@@ -329,3 +329,20 @@ suite "contract and normalize":
     check appendRule(f, "a.com:443", akWritable, proj)
     check "allow a.com:443" in readFile(f)
     removeFile(f)
+
+  when defined(windows):
+    test "universal root `/` covers Windows drive and UNC paths":
+      check isPathUnder(r"C:\Users\admin\.ssh\id_ed25519", "/")
+      check isPathUnder(r"C:\Users\admin\.ssh\id_ed25519", "\\")
+      check isPathUnder(r"\\server\share\file.txt", "/")
+      check isPathUnder("/", "/")
+      check not isPathUnder(r"relative\path", "/")
+      check not isPathUnder("\\", r"C:\proj")
+      check isPathUnder(r"c:\proj\sub\a.txt", r"C:\proj")
+      check not isPathUnder(r"C:\proj2\a.txt", r"C:\proj")
+      let rs = parsePolicy("ask /\nallow ./\n", r"C:\proj")
+      check rs.checkPath("/") == akAsk
+      check rs.checkPath(r"C:\Users\admin\.ssh\id_ed25519") == akAsk
+      check rs.checkPath(r"C:\proj\file.txt") == akWritable
+      let res = parsePolicy("allow /\ndeny C:/priv\n", r"C:\proj").resolve()
+      check r"C:\priv" in res.denied

@@ -25,7 +25,23 @@ proc isPathUnder*(path, root: string): bool =
   ## absolute). Trailing separators are normalised so `/a/b` covers
   ## `/a/b/sub`. An empty `root` matches nothing. Lives here (not in
   ## rules) so the OS backends can use it without the rules cycle.
+  ##
+  ## On Windows, the portable policy root (`/` or `\`) covers every
+  ## absolute path (drive-letter `C:\...`, UNC `\\...`, and POSIX-form
+  ## `/...`), and matching is case-insensitive and separator-tolerant
+  ## so `ask /`, `deny /`, and `allow /` work identically across OSes.
   if root.len == 0: return false
-  if path == root: return true
-  path.len > root.len and path.startsWith(root) and
-    (root.endsWith(DirSep) or path[root.len] == DirSep)
+  when defined(windows):
+    let p = path.replace('/', '\\')
+    let r = root.replace('/', '\\')
+    if r == "\\":
+      return p.len > 0 and (p[0] == '\\' or (p.len >= 2 and p[1] == ':'))
+    let pl = p.toLowerAscii
+    let rl = r.toLowerAscii
+    if pl == rl: return true
+    pl.len > rl.len and pl.startsWith(rl) and
+      (rl.endsWith('\\') or pl[rl.len] == '\\')
+  else:
+    if path == root: return true
+    path.len > root.len and path.startsWith(root) and
+      (root.endsWith(DirSep) or path[root.len] == DirSep)
