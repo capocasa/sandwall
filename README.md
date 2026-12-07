@@ -144,12 +144,16 @@ allow 10.0.0.1:8080 host with port (bare host = all ports)
 allow *             no network restrictions
 ```
 
-The target's first character classifies it: `/` or `C:` absolute path,
-`~` home path, `.` project-relative path, alnum host (hostname, IPv4,
-IPv6, optional `:port`). Later rules supersede earlier ones for the
-targets they name; anything unmentioned is denied. `#` comments and
-blank lines are ignored. A line starting with no access word is treated
-as a host rule, so hostnames like `deny.corp.internal` still parse.
+The target's first character classifies it: `/`, `*:\` (Windows all-drives
+root), `\\` (Windows UNC share), or `C:` absolute path, `~` home path (`~/`
+or `~\`), `.` project-relative path (`./` or `.\`), alnum host (hostname,
+IPv4, IPv6, optional `:port`). On Windows, POSIX/Git-Bash spellings (`/`,
+`./`, `~/`, `/c/...`) are accepted on input, path matching and rule
+deduplication are case-insensitive, and rendered/appended paths use native
+Windows separators (`*:\`, `.\`, `~\`, `C:\...`). Later rules supersede
+earlier ones for the targets they name; anything unmentioned is denied. `#`
+comments and blank lines are ignored. A line starting with no access word is
+treated as a host rule, so hostnames like `deny.corp.internal` still parse.
 
 Host rules fence networking per the previous section: the first host
 rule turns egress loopback-only, and the wall proxy enforces the

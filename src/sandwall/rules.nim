@@ -22,11 +22,13 @@
 ##
 ## Target classification, by first character:
 ##
-##   /            absolute path (POSIX)
+##   /            absolute path (POSIX), or all drives on Windows
+##   *:\          all drives and network shares (Windows; also *:/, *:)
+##   \\           Windows UNC share (e.g. \\server\share)
 ##   X:           absolute path (Windows drive, e.g. C:\work)
-##   ~            home-dir path
-##   .            path relative to the project dir (`./foo`); a bare
-##                access word with no target means the project dir
+##   ~            home-dir path (~/ or ~\)
+##   .            path relative to the project dir (`./foo` or `.\foo`);
+##                a bare access word with no target means the project dir
 ##                itself
 ##   (else)       host rule: hostname, IPv4, or IPv6 address, with an
 ##                optional :port suffix (host:443, [::1]:8080). No port
@@ -37,10 +39,13 @@
 ## `allow *` is special: a host rule matching all networks, i.e. "no
 ## network restrictions".
 ##
-## Display and append contract path targets back to the portable form:
-## under the project dir as `./name` (bare target for the project dir
-## itself), under home as `~/...`; everything else stays absolute.
-## Internal rule storage keeps canonical absolute paths.
+## Display and append contract path targets back to the policy-file form:
+## under the project dir as `./name` (`.\name` on Windows), under home as
+## `~/...` (`~\...` on Windows), universal root as `/` (`*:\` on Windows);
+## everything else stays absolute. Internal rule storage keeps canonical
+## absolute paths. On Windows, POSIX/Git-Bash spellings (`/`, `./`, `~/`,
+## `/c/...`) are accepted on input and path matching/deduplication is
+## case-insensitive.
 ##
 ## Rules run top-to-bottom; for paths, the last rule whose root covers a
 ## concrete path wins. Anything unmentioned is denied.
@@ -57,7 +62,8 @@
 import std/[os, strutils, tables]
 import ./baseline
 import ./paths
-export paths.isPathUnder
+export paths.isPathUnder, paths.isWinAllDrivesTarget, paths.msysDrivePath,
+       paths.toMsysDrivePath, paths.isFilesystemRoot
 
 type
   AccessKind* = enum
@@ -92,10 +98,12 @@ type
 # ---------------------------------------------------------------- classification
 
 proc isAbsTarget*(rest: string): bool =
-  ## True when the target starts absolute: `/`, or a Windows drive root
+  ## True when the target starts absolute: `/`, `\`, Windows UNC `\\...`,
+  ## Windows all-drives root (`*:\`, `*:/`, `*:`), or a Windows drive root
   ## like `C:` or `C:\`.
   if rest.len == 0: return false
-  if rest[0] == '/': return true
+  if rest[0] in {'/', '\\'}: return true
+  if isWinAllDrivesTarget(rest): return true
   rest.len >= 2 and rest[0] in {'A'..'Z', 'a'..'z'} and rest[1] == ':'
 
 # ---------------------------------------------------------------- hosts
@@ -169,13 +177,67 @@ proc classifyTarget*(rest: string): RuleKind =
   ## docs: `./foo` is a path, a bare `foo` is a host. Targets that
   ## fail host validation are dropped by parseHost, never re-read as
   ## paths.
-  if rest.len == 0: return rkPath
-  let c = rest[0]
-  if c in {'/', '~', '.'}: rkPath
-  elif isAbsTarget(rest): rkPath
+  let t = rest.strip()
+  if t.len == 0: return rkPath
+  let c = t[0]
+  if c in {'/', '\\', '~', '.'}: rkPath
+  elif isAbsTarget(t): rkPath
   else: rkHost
 
 # ---------------------------------------------------------------- paths
+
+func formatWindowsPolicyPath*(resolved, projectDir, homeDir: string): string =
+  ## Format a cleaned absolute Windows path in canonical Windows policy
+  ## form: `*:\` for the universal root (`/` or `\`), `.\` / `.\sub`
+  ## under `projectDir`, `~` / `~\sub` under `homeDir`, else native
+  ## `C:\...` (uppercase drive letter) or UNC `\\server\share\...`.
+  ## Prefix checks are case-insensitive so `/c/users/me/foo` still
+  ## contracts to `~\foo`.
+  var p = msysDrivePath(resolved).replace('/', '\\')
+  if p.len == 0:
+    return ""
+  if p == "\\" or isWinAllDrivesTarget(p):
+    return "*:\\"
+  if p.len >= 2 and p[0] in {'a'..'z'} and p[1] == ':':
+    p[0] = p[0].toUpperAscii
+  let pLow = p.toLowerAscii
+  var proj = msysDrivePath(projectDir).replace('/', '\\')
+  while proj.len > 3 and proj[^1] == '\\':
+    proj.setLen(proj.len - 1)
+  if proj.len > 0:
+    let projLow = proj.toLowerAscii
+    if pLow == projLow:
+      return ".\\"
+    let projPrefix = if projLow.endsWith('\\'): projLow else: projLow & "\\"
+    if pLow.len > projPrefix.len and pLow.startsWith(projPrefix):
+      return ".\\" & p[projPrefix.len .. ^1]
+  var home = msysDrivePath(homeDir).replace('/', '\\')
+  while home.len > 3 and home[^1] == '\\':
+    home.setLen(home.len - 1)
+  if home.len > 1:
+    let homeLow = home.toLowerAscii
+    if pLow == homeLow:
+      return "~"
+    let homePrefix = if homeLow.endsWith('\\'): homeLow else: homeLow & "\\"
+    if pLow.len > homePrefix.len and pLow.startsWith(homePrefix):
+      return "~\\" & p[homePrefix.len .. ^1]
+  p
+
+func pathRuleKey*(p: string): string =
+  ## Canonical lookup key for comparing and deduplicating path rules.
+  ## On Windows, paths are case-insensitive, separator-tolerant, MSYS
+  ## drive spellings map to their native drive, and `*:\` / `/` / `\`
+  ## all identify the same universal root.
+  when defined(windows):
+    if isWinAllDrivesTarget(p) or p == "/" or p == "\\":
+      "\\"
+    else:
+      var s = msysDrivePath(p).replace('/', '\\')
+      while s.len > 3 and s[^1] == '\\':
+        s.setLen(s.len - 1)
+      s.toLowerAscii
+  else:
+    p
 
 proc canonicalForDisplay(p: string): string =
   ## Symlink-resolved form for display contraction only. macOS returns
@@ -184,16 +246,18 @@ proc canonicalForDisplay(p: string): string =
   ## miss the project prefix and render absolute. Resolution is
   ## prefix-wise: realpath fails on paths that do not exist yet, so
   ## resolve the longest existing ancestor and re-append the tail.
-  ## The walk stops at a bare drive prefix on Windows: `C:` is not an
-  ## ancestor but the process's current directory ON that drive, so
-  ## resolving it maps a drive-relative path onto the cwd and makes
-  ## contraction see a nonexistent `C:\foo` as `./foo` under the
-  ## project.
+  ## The walk stops at a bare drive prefix or `\` on Windows: `C:` is
+  ## not an ancestor but the process's current directory ON that drive,
+  ## and single-leading-`\` POSIX-shaped paths like `\etc\hosts` must
+  ## not be rewritten onto the current drive.
+  when defined(windows):
+    if p.len > 0 and p[0] == '\\' and not p.startsWith("\\\\"):
+      return p
   var dir = p
   var tail = ""
   while dir.len > 0:
     when defined(windows):
-      if dir.len in 2..3 and dir[1] == ':': break
+      if dir == "\\" or (dir.len in 2..3 and dir[1] == ':'): break
     try:
       let r = expandFilename(dir)
       if r.len > 0:
@@ -207,40 +271,74 @@ proc canonicalForDisplay(p: string): string =
   p
 
 proc contractPath*(path, projectDir: string): string =
-  ## The portable policy-file form of an absolute cleaned path: under
-  ## `projectDir` as `./name` (`./` for the project dir itself; the bare
-  ## verb parses to the same rule but reads as a rule that lost its
-  ## target), under home as `~/...`, else absolute with '/' separators.
+  ## The policy-file form of an absolute cleaned path: under
+  ## `projectDir` as `./name` (`./` for the project dir itself; `.\name`
+  ## and `.\` on Windows), under home as `~/...` (`~\...` on Windows),
+  ## universal root as `/` (`*:\` on Windows), else absolute.
   ## Display and append only; internal rule storage stays absolute.
-  let proj = projectDir.normalizedPath
-  let pathC = canonicalForDisplay(path)
-  let projC = canonicalForDisplay(proj)
-  # The policy file is portable text: the separator in the emitted
-  # form is always '/', on every OS (normalizePolicyPath accepts both
-  # when parsing back).
-  if pathC == projC: return "./"
-  if pathC.len > projC.len and pathC.startsWith(projC & DirSep):
-    return "./" & (pathC[projC.len + 1 .. ^1]).replace(DirSep, '/')
-  let home = getHomeDir().normalizedPath
-  if home.len > 1 or (home.len == 1 and home != $DirSep):
-    if path == home: return "~"
-    if path.len > home.len and
-        path.startsWith(home & DirSep):
-      return "~/" & (path[home.len + 1 .. ^1]).replace(DirSep, '/')
-  path.replace(DirSep, '/')
+  when defined(windows):
+    if path.len == 0: return ""
+    let p =
+      if path == "\\" or path == "/" or isWinAllDrivesTarget(path):
+        "\\"
+      else:
+        canonicalForDisplay(msysDrivePath(path).normalizedPath)
+    let proj = canonicalForDisplay(msysDrivePath(projectDir).normalizedPath)
+    let home = canonicalForDisplay(getHomeDir().normalizedPath)
+    formatWindowsPolicyPath(p, proj, home)
+  else:
+    let proj = projectDir.normalizedPath
+    let pathC = canonicalForDisplay(path)
+    let projC = canonicalForDisplay(proj)
+    # The policy file is portable text: the separator in the emitted
+    # form is always '/', on POSIX (normalizePolicyPath accepts both
+    # when parsing back).
+    if pathC == projC: return "./"
+    if pathC.len > projC.len and pathC.startsWith(projC & DirSep):
+      return "./" & (pathC[projC.len + 1 .. ^1]).replace(DirSep, '/')
+    let home = getHomeDir().normalizedPath
+    if home.len > 1 or (home.len == 1 and home != $DirSep):
+      if path == home: return "~"
+      if path.len > home.len and
+          path.startsWith(home & DirSep):
+        return "~/" & (path[home.len + 1 .. ^1]).replace(DirSep, '/')
+    path.replace(DirSep, '/')
 
 proc normalizePolicyPath*(p: string; projectDir: string): string =
   ## Resolve a policy path target to an absolute, cleaned form. An empty
   ## target (the bare access code) becomes `projectDir` itself. Tilde is
   ## expanded. No symlink resolution: the policy file is hand-written and
   ## the literal cleaned form is what the user expects to match.
+  ##
+  ## On Windows, `*:\` / `*:/` / `*:` / `/` / `\` normalize to the
+  ## universal root `\`, MSYS `/c/...` and `\c\...` map to `C:\...`,
+  ## UNC `\\server\share` and `//server/share` normalize to
+  ## `\\server\share`, and drive letters uppercase.
   var q = p.strip
-  if q.len == 0: return projectDir
-  if q.startsWith("~"): q = expandTilde(q)
-  try:
-    if isAbsolute(q): q.normalizedPath else: (projectDir / q).normalizedPath
-  except CatchableError:
-    q
+  when defined(windows):
+    if q.len == 0:
+      result = msysDrivePath(projectDir).normalizedPath
+      if result.len >= 2 and result[0] in {'a'..'z'} and result[1] == ':':
+        result[0] = result[0].toUpperAscii
+      return
+    if isWinAllDrivesTarget(q) or q == "/" or q == "\\":
+      return "\\"
+    if q.startsWith("~"): q = expandTilde(q)
+    q = msysDrivePath(q)
+    try:
+      result = if isAbsolute(q): q.normalizedPath
+               else: (msysDrivePath(projectDir) / q).normalizedPath
+    except CatchableError:
+      result = q
+    if result.len >= 2 and result[0] in {'a'..'z'} and result[1] == ':':
+      result[0] = result[0].toUpperAscii
+  else:
+    if q.len == 0: return projectDir
+    if q.startsWith("~"): q = expandTilde(q)
+    try:
+      if isAbsolute(q): q.normalizedPath else: (projectDir / q).normalizedPath
+    except CatchableError:
+      q
 
 # ---------------------------------------------------------------- parsing
 
@@ -265,7 +363,7 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
     of "ask": access = akAsk
     else: rest = line
     if rest.len == 0:
-      rest = line[first.len .. ^1].strip(leading = true, trailing = false)
+      rest = line[first.len .. ^1].strip()
     if classifyTarget(rest) == rkPath:
       result.add Rule(access: access, kind: rkPath,
                       path: normalizePolicyPath(rest, projectDir))
@@ -297,23 +395,27 @@ proc checkPath*(rules: openArray[Rule]; path: string): AccessKind =
 proc resolve*(rules: openArray[Rule]): Resolved =
   ## Walk the ordered rules into the consumed form. Last-wins per
   ## canonical path: a later rule for a path supersedes every earlier one
-  ## for that same path. Deny is the default for anything unmentioned, so
-  ## deny rules only matter as overrides of earlier allows; they drop the
-  ## path from both lists. Host rules pass through with their access
-  ## intact (last-wins per host:port key only collapses repeats of the
-  ## exact same key); the wall matcher applies ordering across keys.
+  ## for that same path (case-insensitively on Windows). Deny is the
+  ## default for anything unmentioned, so deny rules only matter as
+  ## overrides of earlier allows; they drop the path from both lists.
+  ## Host rules pass through with their access intact (last-wins per
+  ## host:port key only collapses repeats of the exact same key); the
+  ## wall matcher applies ordering across keys.
   var latest: Table[string, AccessKind]
   var lastIndex: Table[string, int]
+  var pathForKey: Table[string, string]
   var order: seq[string]
   for i, r in rules:
     case r.kind
     of rkPath:
-      if r.path notin latest: order.add r.path
-      latest[r.path] = r.access
-      lastIndex[r.path] = i
+      let key = "\x01" & pathRuleKey(r.path)
+      if key notin latest: order.add key
+      pathForKey[key] = r.path
+      latest[key] = r.access
+      lastIndex[key] = i
     of rkHost:
-      let key = r.host & ":" & $r.port
-      if key notin latest: order.add "\x00" & key
+      let key = "\x00" & r.host & ":" & $r.port
+      if key notin latest: order.add key
       latest[key] = r.access
       lastIndex[key] = i
   for k in order:
@@ -324,15 +426,16 @@ proc resolve*(rules: openArray[Rule]): Resolved =
       # sees them in policy order). The wall's HostList does the real
       # last-wins at match time. akReadOnly and akAsk are meaningless
       # for hosts (the wall has no user to ask) and dropped.
-      if latest[key] in {akDeny, akWritable}:
+      if latest[k] in {akDeny, akWritable}:
         let c = key.rfind(':')
-        result.hosts.add Rule(access: latest[key], kind: rkHost,
+        result.hosts.add Rule(access: latest[k], kind: rkHost,
                               host: key[0 .. c - 1],
                               port: uint16(parseUInt(key[c + 1 .. ^1])))
     else:
+      let p = pathForKey[k]
       case latest[k]
-      of akWritable: result.writable.add k
-      of akReadOnly: result.readonly.add k
+      of akWritable: result.writable.add p
+      of akReadOnly: result.readonly.add p
       of akDeny, akAsk:
         # A deny (and an ask, which denies until the consumer's user
         # approves and rewrites the policy) needs compensating
@@ -349,26 +452,27 @@ proc resolve*(rules: openArray[Rule]): Resolved =
           let rr = rules[j]
           if rr.kind == rkPath and
               rr.access in {akWritable, akReadOnly} and
-              isPathUnder(k, rr.path):
+              isPathUnder(p, rr.path):
             superseded = true
             break
         if superseded: continue
         for w in result.writable:
-          if isPathUnder(k, w): result.denied.add k; break
-        if k notin result.denied:
+          if isPathUnder(p, w): result.denied.add p; break
+        if p notin result.denied:
           for ro in result.readonly:
-            if isPathUnder(k, ro): result.denied.add k; break
-        if k notin result.denied:
+            if isPathUnder(p, ro): result.denied.add p; break
+        if p notin result.denied:
           for b in baselineRead:
-            if isPathUnder(k, b): result.denied.add k; break
+            if isPathUnder(p, b): result.denied.add p; break
 
 proc renderPolicy*(rules: openArray[Rule];
                    projectDir = ""): string =
   ## Human-readable dump of the effective rules, newest last (matching
   ## file order). Hidden rules (implicit guards) are enforced but not
   ## shown. With a non-empty `projectDir`, path targets contract to the
-  ## portable form (`./foo` under the project dir, `./` for the project
-  ## dir itself, `~/...` under home); with empty, paths print absolute.
+  ## policy-file form (`./foo` / `.\foo` under the project dir, `./` / `.\`
+  ## for the project dir itself, `~/...` / `~\...` under home, `/` / `*:\`
+  ## for the universal root); with empty, paths print absolute.
   var shown = 0
   for r in rules:
     if not r.hidden: inc shown
@@ -384,8 +488,16 @@ proc renderPolicy*(rules: openArray[Rule];
       of akAsk: "ask     "
     case r.kind
     of rkPath:
-      let p = if projectDir.len > 0: contractPath(r.path, projectDir)
-              else: r.path
+      let p =
+        if projectDir.len > 0: contractPath(r.path, projectDir)
+        else:
+          when defined(windows):
+            if r.path == "\\" or r.path == "/" or isWinAllDrivesTarget(r.path):
+              "*:\\"
+            else:
+              r.path
+          else:
+            r.path
       result.add label & "  " & p & "\n"
     of rkHost:
       let suffix = if r.port == 0: "" else: ":" & $r.port
@@ -399,15 +511,15 @@ proc replaceAccess*(text, target, verb: string;
   ## `deny.corp.internal` is never mistaken for a deny rule. Host rules
   ## compare on the (host, port) pair, and a malformed host line is
   ## never stripped. Path rules compare on their resolved absolute
-  ## form when `projectDir` is given, so `./foo` and `/proj/dir/foo`
-  ## match the same rule; without `projectDir` they compare literal,
-  ## an exact string match or a bare verb (the project dir) when
-  ## `target` is empty. Lines that fail to parse keep their place,
-  ## untouched.
+  ## form (case-insensitively on Windows) when `projectDir` is given, so
+  ## `./foo` and `/proj/dir/foo` (or `C:\Foo` and `/c/foo`) match the
+  ## same rule; without `projectDir` they compare literal, an exact
+  ## string match or a bare verb (the project dir) when `target` is
+  ## empty. Lines that fail to parse keep their place, untouched.
   let cmpPaths = projectDir.len > 0
   let targetKey =
     if classifyTarget(target) == rkPath:
-      if cmpPaths: ("\x01", normalizePolicyPath(target, projectDir))
+      if cmpPaths: ("\x01", pathRuleKey(normalizePolicyPath(target, projectDir)))
       else: ("\x01", target)
     else:
       try:
@@ -427,10 +539,10 @@ proc replaceAccess*(text, target, verb: string;
     let first = line.split(Whitespace, 1)[0]
     var rest = ""
     if first in ["allow", "deny", "readonly", "ask"]:
-      rest = line[first.len .. ^1].strip(leading = true, trailing = false)
+      rest = line[first.len .. ^1].strip()
       let ruleKey =
         if classifyTarget(rest) == rkPath:
-          if cmpPaths: ("\x01", normalizePolicyPath(rest, projectDir))
+          if cmpPaths: ("\x01", pathRuleKey(normalizePolicyPath(rest, projectDir)))
           else: ("\x01", rest)
         else:
           try:

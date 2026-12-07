@@ -10,12 +10,20 @@ suite "target classification":
   test "absolute paths":
     check classifyTarget("/home/carlo") == rkPath
     check classifyTarget("/") == rkPath
-  test "windows drive paths":
+  test "windows drive, UNC, and all-drives paths":
     check classifyTarget("C:\\Users\\x") == rkPath
     check classifyTarget("c:/work") == rkPath
+    check classifyTarget("*:\\") == rkPath
+    check classifyTarget("*:/") == rkPath
+    check classifyTarget("*:") == rkPath
+    check classifyTarget("\\\\server\\share") == rkPath
+    check classifyTarget("\\") == rkPath
+    check classifyTarget("\\c\\Tools") == rkPath
   test "tilde and relative":
     check classifyTarget("~/.config") == rkPath
+    check classifyTarget("~\\.config") == rkPath
     check classifyTarget("./foo") == rkPath
+    check classifyTarget(".\\foo") == rkPath
     check classifyTarget(".") == rkPath
     check classifyTarget("") == rkPath
   test "bare words are hosts, never paths":
@@ -175,7 +183,8 @@ suite "ask verb":
     check r.hosts.len == 0
   test "render label":
     let pol = parsePolicy("ask ./vault\n", proj)
-    check "ask       ./vault" in renderPolicy(pol, proj)
+    const wantVault = when defined(windows): ".\\vault" else: "./vault"
+    check ("ask       " & wantVault) in renderPolicy(pol, proj)
   test "appendRule writes the ask word and replaces an ask in place":
     let dir = getTempDir() / "sw-ask-append"
     createDir(dir)
@@ -184,7 +193,8 @@ suite "ask verb":
     check appendRule(f, "./vault", akAsk, proj)
     let text = readFile(f)
     check text.count("vault") == 1
-    check text.strip.endsWith("ask ./vault")
+    const wantVault = when defined(windows): ".\\vault" else: "./vault"
+    check text.strip.endsWith("ask " & wantVault)
 
 suite "concatenated levels":
   # Cascade semantics are the consumer's job (3code concatenates its
@@ -268,11 +278,15 @@ suite "render and append":
     removeFile(f)
 
 suite "contract and normalize":
+  const
+    relSep = when defined(windows): "\\" else: "/"
+    relCur = "." & relSep
   test "contractPath":
-    check contractPath((proj / "foo").normalizedPath, proj) == "./foo"
-    check contractPath((proj / "a" / "foo").normalizedPath, proj) == "./a/foo"
-    check contractPath(proj.normalizedPath, proj) == "./"
-    check contractPath((proj / ".git").normalizedPath, proj) == "./.git"
+    check contractPath((proj / "foo").normalizedPath, proj) == relCur & "foo"
+    check contractPath((proj / "a" / "foo").normalizedPath, proj) ==
+      relCur & "a" & relSep & "foo"
+    check contractPath(proj.normalizedPath, proj) == relCur
+    check contractPath((proj / ".git").normalizedPath, proj) == relCur & ".git"
     when not defined(windows):
       check contractPath("/etc/passwd", proj) == "/etc/passwd"
       let home = getHomeDir().normalizedPath
@@ -296,53 +310,160 @@ suite "contract and normalize":
   test "renderPolicy contracts paths with projectDir":
     let pol = parsePolicy("allow\ndeny ./.git\nreadonly ~/x\nallow /etc\n", proj)
     let s = renderPolicy(pol, proj)
-    check "./.git" in s
-    check "~/x" in s
+    check (relCur & ".git") in s
+    check ("~" & relSep & "x") in s
     check proj notin s
     when not defined(windows):
       check "/etc" in s
 
-  test "appendRule normalizes targets to the portable form":
+  test "appendRule normalizes targets to the policy-file form":
     let f = getTempDir() / "sandwall-test-policy"
     removeFile(f)
     check appendRule(f, (proj / "src").normalizedPath, akReadOnly, proj)
     check appendRule(f, "./build", akWritable, proj)
-    check readFile(f) == "readonly ./src\nallow ./build\n"
+    check readFile(f) ==
+      "readonly " & relCur & "src\nallow " & relCur & "build\n"
     # absolute home target contracts to ~
     let home = getHomeDir().normalizedPath
     check appendRule(f, home / "dl", akDeny, proj)
-    check readFile(f) == "readonly ./src\nallow ./build\ndeny ~/dl\n"
+    check readFile(f) ==
+      "readonly " & relCur & "src\nallow " & relCur & "build\ndeny ~" & relSep & "dl\n"
     removeFile(f)
 
   test "appendRule dedupes ./foo and absolute forms":
     let f = getTempDir() / "sandwall-test-policy"
     writeFile(f, "# c\nallow ./src\nreadonly /lib\n")
     check appendRule(f, "./src", akDeny, proj)
-    check readFile(f) == "# c\nreadonly /lib\ndeny ./src\n"
+    check readFile(f) == "# c\nreadonly /lib\ndeny " & relCur & "src\n"
     check appendRule(f, (proj / "src").normalizedPath, akWritable, proj)
-    check readFile(f) == "# c\nreadonly /lib\nallow ./src\n"
+    check readFile(f) == "# c\nreadonly /lib\nallow " & relCur & "src\n"
     # a pre-existing absolute rule in the file matches the same path
     writeFile(f, "deny " & (proj / "x").normalizedPath & "\n")
     check appendRule(f, "./x", akWritable, proj)
-    check readFile(f) == "allow ./x\n"
+    check readFile(f) == "allow " & relCur & "x\n"
     # bare words are hosts: untouched by path logic, pass through
     check appendRule(f, "a.com:443", akWritable, proj)
     check "allow a.com:443" in readFile(f)
     removeFile(f)
 
+  test "windows path consistency helpers (cross-platform)":
+    check msysDrivePath("/c/Windows/System32") == "C:\\Windows\\System32"
+    check msysDrivePath("\\d\\repos\\app") == "D:\\repos\\app"
+    check msysDrivePath("/c") == "C:\\"
+    check msysDrivePath("/c/") == "C:\\"
+    check msysDrivePath("/") == "/"
+    check msysDrivePath("/dev/null") == "/dev/null"
+    check msysDrivePath("\\Users\\me") == "\\Users\\me"
+    check msysDrivePath("\\\\server\\share") == "\\\\server\\share"
+    check msysDrivePath("C:\\Windows") == "C:\\Windows"
+    check toMsysDrivePath("C:\\Windows\\System32") == "/c/Windows/System32"
+    check toMsysDrivePath("d:/repos/app") == "/d/repos/app"
+    check toMsysDrivePath("C:\\") == "/c/"
+    check toMsysDrivePath("C:") == "/c/"
+    check toMsysDrivePath("\\\\server\\share") == ""
+    check toMsysDrivePath("/tmp/x") == ""
+    check isWinAllDrivesTarget("*:\\")
+    check isWinAllDrivesTarget("*:/")
+    check isWinAllDrivesTarget("*:")
+    check not isWinAllDrivesTarget("*")
+    check not isWinAllDrivesTarget("C:\\")
+    check not isWinAllDrivesTarget("/")
+    let wproj = "C:\\Users\\Admin\\work\\proj"
+    let whome = "C:\\Users\\Admin\\"
+    check formatWindowsPolicyPath("\\", wproj, whome) == "*:\\"
+    check formatWindowsPolicyPath("/", wproj, whome) == "*:\\"
+    check formatWindowsPolicyPath("*:\\", wproj, whome) == "*:\\"
+    check formatWindowsPolicyPath(wproj, wproj, whome) == ".\\"
+    check formatWindowsPolicyPath("c:\\users\\admin\\work\\proj\\vault\\k.txt", wproj, whome) ==
+      ".\\vault\\k.txt"
+    check formatWindowsPolicyPath("/c/users/admin/work/proj/vault/k.txt", wproj, whome) ==
+      ".\\vault\\k.txt"
+    check formatWindowsPolicyPath("C:\\Users\\Admin", wproj, whome) == "~"
+    check formatWindowsPolicyPath("/c/users/admin/AppData/Local/Temp", wproj, whome) ==
+      "~\\AppData\\Local\\Temp"
+    check formatWindowsPolicyPath("c:/Windows/Temp/k.txt", wproj, whome) ==
+      "C:\\Windows\\Temp\\k.txt"
+    check formatWindowsPolicyPath("/d/repos/foo", wproj, whome) ==
+      "D:\\repos\\foo"
+    check formatWindowsPolicyPath("//nas/share/dir", wproj, whome) ==
+      "\\\\nas\\share\\dir"
+    check isFilesystemRoot("/")
+    check isFilesystemRoot("")
+    when not defined(windows):
+      check not isFilesystemRoot("/tmp")
+
   when defined(windows):
-    test "universal root `/` covers Windows drive and UNC paths":
+    test "universal root `*:\\` and `/` cover Windows drive, UNC, and MSYS paths":
       check isPathUnder(r"C:\Users\admin\.ssh\id_ed25519", "/")
       check isPathUnder(r"C:\Users\admin\.ssh\id_ed25519", "\\")
+      check isPathUnder(r"C:\Users\admin\.ssh\id_ed25519", r"*:\")
+      check isPathUnder("/c/Users/admin/.ssh/id_ed25519", r"*:\")
       check isPathUnder(r"\\server\share\file.txt", "/")
+      check isPathUnder(r"\\server\share\file.txt", r"*:\")
       check isPathUnder("/", "/")
+      check isPathUnder(r"*:\", "/")
       check not isPathUnder(r"relative\path", "/")
+      check not isPathUnder(r"relative\path", r"*:\")
       check not isPathUnder("\\", r"C:\proj")
       check isPathUnder(r"c:\proj\sub\a.txt", r"C:\proj")
+      check isPathUnder("/c/proj/sub/a.txt", r"C:\proj")
       check not isPathUnder(r"C:\proj2\a.txt", r"C:\proj")
-      let rs = parsePolicy("ask /\nallow ./\n", r"C:\proj")
+      let rs = parsePolicy("ask *:\\\nallow .\\\n", r"C:\proj")
       check rs.checkPath("/") == akAsk
+      check rs.checkPath(r"*:\") == akAsk
       check rs.checkPath(r"C:\Users\admin\.ssh\id_ed25519") == akAsk
+      check rs.checkPath("/c/Users/admin/.ssh/id_ed25519") == akAsk
+      check rs.checkPath(r"\\nas\share\file.txt") == akAsk
       check rs.checkPath(r"C:\proj\file.txt") == akWritable
-      let res = parsePolicy("allow /\ndeny C:/priv\n", r"C:\proj").resolve()
+      let res = parsePolicy("allow *:\\\ndeny C:/priv\n", r"C:\proj").resolve()
       check r"C:\priv" in res.denied
+
+    test "parsePolicy, resolve, renderPolicy, and appendRule handle Windows spellings":
+      let raw = """
+# Windows policy
+ask *:\
+allow ~\AppData\Local\Temp
+allow /c/Tools/Nim
+deny c:\tools\nim
+deny \\nas\share\secrets
+allow .\
+allow github.com:443
+allow *
+"""
+      let pol = parsePolicy(raw, r"C:\work\proj")
+      check pol.len == 8
+      check pol[0].kind == rkPath and pol[0].path == "\\" and pol[0].access == akAsk
+      check pol[2].kind == rkPath and pol[2].path == r"C:\Tools\Nim"
+      check pol[3].kind == rkPath and pol[3].path == r"C:\tools\nim"
+      check pol[4].kind == rkPath and pol[4].path == r"\\nas\share\secrets"
+      check pol[5].kind == rkPath and pol[5].path == r"C:\work\proj"
+      check pol[6].kind == rkHost and pol[6].host == "github.com" and pol[6].port == 443
+      check pol[7].kind == rkHost and pol[7].host == "*" and pol[7].port == 0
+      # Case-insensitive collapse in resolve: allow /c/Tools/Nim + deny c:\tools\nim
+      let res = pol.resolve()
+      check r"C:\Tools\Nim" notin res.writable
+      check r"C:\tools\nim" notin res.writable
+      check r"C:\work\proj" in res.writable
+      # renderPolicy emits native Windows forms including *:\ and .\
+      let rendered = renderPolicy(pol, r"C:\work\proj")
+      check "ask       *:\\\n" in rendered
+      check "allow     .\\\n" in rendered
+      check "deny      \\\\nas\\share\\secrets\n" in rendered
+      # replaceAccess / appendRule match case-insensitively and across *:\ vs /
+      let f = getTempDir() / "sandwall-win-dedup-policy"
+      writeFile(f, "deny /\nallow /c/Tools/Nim\n")
+      check appendRule(f, r"*:", akAsk, r"C:\work\proj")
+      check appendRule(f, r"c:\tools\nim", akDeny, r"C:\work\proj")
+      let text = readFile(f)
+      check text == "ask *:\\\ndeny C:\\tools\\nim\n"
+      removeFile(f)
+      # isFilesystemRoot on Windows
+      check isFilesystemRoot("\\")
+      check isFilesystemRoot("/")
+      check isFilesystemRoot(r"*:\")
+      check isFilesystemRoot(r"C:\")
+      check isFilesystemRoot("c:")
+      check isFilesystemRoot(r"\\host\share")
+      check isFilesystemRoot("//host/share")
+      check not isFilesystemRoot(r"C:\Users")
+      check not isFilesystemRoot(r"\\host\share\sub")

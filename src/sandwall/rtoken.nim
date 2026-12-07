@@ -199,8 +199,8 @@ when defined(windows):
     ## so only ancestors under a user profile are stamped.
     result = @[]
     var dir = splitFile(path).dir
-    const userProfileRoot = "\\Users\\"
-    while dir.len > 3 and dir.contains(userProfileRoot):
+    const userProfileRoot = "\\users\\"
+    while dir.len > 3 and dir.toLowerAscii.contains(userProfileRoot):
       let parent = splitFile(dir).dir
       if parent.len <= 3: break
       result.add dir
@@ -222,7 +222,9 @@ when defined(windows):
     let sid = sandboxUserSid()
     for p in writable:
       let n = norm(p)
-      if n.len == 0 or n in seen: continue
+      if n.len == 0 or n == "\\": continue
+      let key = n.toLowerAscii
+      if key in seen: continue
       # A writable rule for a path that does not exist (a build dir not
       # yet created, a typo, a stale profile the policy still names)
       # cannot be stamped: readDacl raises on a missing object and would
@@ -231,7 +233,7 @@ when defined(windows):
       # writable project root still yields writable new subdirs; with no
       # allowed ancestor the create fails exactly as the deny intends.
       if not dirExists(n) and not fileExists(n): continue
-      seen.add(n)
+      seen.add(key)
       for anc in ancestorsNeedGrant(n):
         # Skip the stamp when the traverse ACE is already there: a
         # redundant SetNamedSecurityInfoW on a profile dir costs
@@ -253,9 +255,11 @@ when defined(windows):
       # A readonly rule for a path that does not exist (a policy guard
       # on a repo .sandbox that was never created) must be a no-op:
       # readDacl on a missing file raises error 2 and kills the run.
-      if n.len == 0 or n in seen: continue
+      if n.len == 0 or n == "\\": continue
+      let key = n.toLowerAscii
+      if key in seen: continue
       if not dirExists(n) and not fileExists(n): continue
-      seen.add(n)
+      seen.add(key)
       for anc in ancestorsNeedGrant(n):
         if acl.hasSidAce(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0)):
           continue
@@ -271,7 +275,7 @@ when defined(windows):
         DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE))
     for d in denied:
       let n = norm(d)
-      if n.len == 0: continue
+      if n.len == 0 or n == "\\": continue
       # A deny on a not-yet-existing path cannot be stamped - but under
       # an allowed root the child WOULD create it through the parent's
       # inheritable ALLOW, and the deny would never bite (per-file ask
