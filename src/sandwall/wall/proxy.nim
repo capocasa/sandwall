@@ -474,6 +474,35 @@ proc acceptThread(sh: ptr ProxyShared) {.thread.} =
 
 # ------------------------------------------------------------- public
 
+proc wallProxyRegPreamble*(port: uint16): string =
+  ## The `reg.exe` lines a Windows fenced child runs before the user's
+  ## own command, publishing the wall proxy as that user's
+  ## WinINET/WinHTTP proxy.
+  ##
+  ## Proxy-unaware TLS stacks need this: schannel (curl.exe, git over
+  ## https, PowerShell) hands certificate validation to crypt32, which
+  ## fetches CRL/OCSP in its own WinHTTP session and reads only the
+  ## machine WinHTTP settings or the per-user Internet Settings key.
+  ## `http_proxy` in the environment never reaches it, so behind a
+  ## loopback-only fence the fetch dies CRYPT_E_REVOCATION_OFFLINE and
+  ## every https tool fails even though the proxy would allow the host.
+  ##
+  ## The write lands in HKCU, a real hive only when the child was
+  ## logged on with its profile loaded (rtoken.spawnSandboxed does that
+  ## first); on a profileless logon it fails and the run keeps the old
+  ## proxy-less behaviour. Failures stay quiet: a missing `reg.exe`
+  ## must not fail the user's command, and the proxy env vars still
+  ## cover the tools that honour them.
+  const key = "'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\" &
+              "Internet Settings'"
+  let server = "127.0.0.1:" & $port
+  result = "reg.exe add " & key & " /v ProxyEnable /t REG_DWORD /d 1 /f " &
+    ">/dev/null 2>&1; " &
+    "reg.exe add " & key & " /v ProxyServer /t REG_SZ /d '" & server &
+    "' /f >/dev/null 2>&1; " &
+    "reg.exe add " & key & " /v ProxyOverride /t REG_SZ /d '<local>' /f " &
+    ">/dev/null 2>&1; "
+
 when defined(posix):
   proc listenUnix(path: string): SocketHandle =
     ## Bind and listen on the AF_UNIX socket at `path`, replacing a stale

@@ -5,6 +5,24 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+- Windows: a fenced child's shell can publish the wall proxy as the
+  sandbox user's WinINET/WinHTTP proxy (`wallProxyRegPreamble`).
+  Schannel-based tools hand certificate validation to crypt32, which
+  fetches CRL/OCSP in its own WinHTTP session and reads only Windows
+  proxy configuration; behind the loopback-only WFP fence the fetch
+  died CRYPT_E_REVOCATION_OFFLINE and every https tool failed.
+
+### Changed
+
+- Windows: the sandbox child is logged on with its profile loaded
+  (`LOGON_WITH_PROFILE`), falling back to a profileless logon when the
+  profile cannot load. Without a loaded hive the child's HKCU is
+  `HKU\.DEFAULT`, which is not writable, so nothing could publish the
+  proxy configuration above (and crypt32 found no per-user proxy at
+  all).
+
 ### Removed
 
 - The forwarder (raw egress) path that 0.6.0 to 0.6.2 shipped: fence

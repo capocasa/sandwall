@@ -175,8 +175,12 @@ when defined(windows):
 
   var logonFlagsTried = false
   var logonFlagsCache: DWORD = LOGON_WITH_PROFILE
-    ## First spawn tries logonFlags=0 (no profile load). If that
-    ## fails, fall back to LOGON_WITH_PROFILE and keep that choice.
+    ## First spawn logs the sandbox user on with the profile loaded. The
+    ## per-user hive is where crypt32/WinHTTP look for a proxy
+    ## configuration, and a profileless network logon has none (HKCU
+    ## resolves to .DEFAULT), which leaves a proxy-unaware TLS stack
+    ## (schannel) fetching CRLs unproxied behind the WFP fence. If the
+    ## profile cannot load, log the user on without it instead.
 
   proc sandboxUserSid*(): winlean.PSID =
     ## Resolve (and cache) the sandbox user's SID from its name.
@@ -453,20 +457,23 @@ when defined(windows):
       let flags = (if not envW.isNil:
         DWORD(CREATE_UNICODE_ENVIRONMENT) else: 0'i32) or
         DWORD(CREATE_NO_WINDOW) or DWORD(CREATE_BREAKAWAY_FROM_JOB)
-      # Profile load is the usual multi-hundred-ms CPLW tax. The
-      # sandwall profile already exists after setup; try logonFlags=0
-      # first and keep LOGON_WITH_PROFILE only if that fails.
-      var logon = if logonFlagsTried: logonFlagsCache else: 0'i32
+      # Prefer the profile load (the usual multi-hundred-ms CPLW tax):
+      # it is what gives the child a usable HKCU, where crypt32/WinHTTP
+      # look for the proxy that a proxy-unaware TLS stack (schannel)
+      # needs, and a profileless network logon has no hive of its own.
+      # A profile that cannot load degrades to the profileless logon
+      # for the rest of the process instead of failing the run.
+      var logon: DWORD = if logonFlagsTried: logonFlagsCache
+                         else: DWORD(LOGON_WITH_PROFILE)
       if createProcessWithLogonW(userW, domW, pwW, logon, nil, cmdW, flags,
           cast[pointer](envW), cwdW, addr si, addr pi) == 0:
-        if not logonFlagsTried and logon == 0:
-          if createProcessWithLogonW(userW, domW, pwW,
-              DWORD(LOGON_WITH_PROFILE), nil, cmdW, flags,
-              cast[pointer](envW), cwdW, addr si, addr pi) == 0:
+        if not logonFlagsTried and logon != 0:
+          if createProcessWithLogonW(userW, domW, pwW, 0'i32, nil, cmdW,
+              flags, cast[pointer](envW), cwdW, addr si, addr pi) == 0:
             raise newException(OSError,
               "sandwall windows-user: CreateProcessWithLogonW failed (error " &
               $getLastError() & ")")
-          logon = DWORD(LOGON_WITH_PROFILE)
+          logon = 0
         else:
           raise newException(OSError,
             "sandwall windows-user: CreateProcessWithLogonW failed (error " &

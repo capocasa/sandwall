@@ -164,3 +164,20 @@ suite "wall proxy":
       line = recvLine(c, 5_000)
       check line.contains("200")
       c.close()
+
+  test "reg preamble publishes the loopback proxy in Internet Settings":
+    ## The Windows child-side preamble: crypt32 reads the proxy from
+    ## the per-user key, never from the environment, so this string is
+    ## the only thing that makes a schannel CRL fetch work behind the
+    ## fence. Pure formatting, checked here so a typo cannot ship.
+    let p = wallProxyRegPreamble(60080)
+    let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\" &
+              "Internet Settings"
+    check p.contains("reg.exe add '" & key & "'")
+    check p.contains("/v ProxyEnable /t REG_DWORD /d 1")
+    check p.contains("/v ProxyServer /t REG_SZ /d '127.0.0.1:60080'")
+    check p.contains("/v ProxyOverride /t REG_SZ /d '<local>'")
+    # every line is silenced: the preamble must never write to the
+    # command's own stdout/stderr
+    check p.count(">/dev/null 2>&1") == 3
+    check p.endsWith("; ")
