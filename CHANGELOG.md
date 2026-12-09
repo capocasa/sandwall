@@ -5,6 +5,14 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Fixed
+
+- Windows: `wallProxyRegPreamble` now prefixes every `reg.exe` call with
+  `MSYS_NO_PATHCONV=1` (preventing MSYS2/Git-Bash from rewriting `/v`,
+  `/t`, `/d`, `/f` into Windows paths) and writes the binary
+  `Connections\DefaultConnectionSettings` blob that Windows 11
+  crypt32/WinHTTP reads for schannel CRL/OCSP fetches.
+
 ### Added
 
 - Windows: a fenced child's shell can publish the wall proxy as the

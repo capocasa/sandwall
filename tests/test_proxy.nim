@@ -173,11 +173,16 @@ suite "wall proxy":
     let p = wallProxyRegPreamble(60080)
     let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\" &
               "Internet Settings"
-    check p.contains("reg.exe add '" & key & "'")
+    let connKey = key & "\\Connections"
+    check p.contains("MSYS_NO_PATHCONV=1 reg.exe add '" & key & "'")
     check p.contains("/v ProxyEnable /t REG_DWORD /d 1")
     check p.contains("/v ProxyServer /t REG_SZ /d '127.0.0.1:60080'")
     check p.contains("/v ProxyOverride /t REG_SZ /d '<local>'")
-    # every line is silenced: the preamble must never write to the
-    # command's own stdout/stderr
-    check p.count(">/dev/null 2>&1") == 3
+    check p.contains("MSYS_NO_PATHCONV=1 reg.exe add '" & connKey & "'")
+    check p.contains("/v DefaultConnectionSettings /t REG_BINARY /d " &
+                     defaultConnSettingsHex("127.0.0.1:60080", "<local>", 60080))
+    # every line sets MSYS_NO_PATHCONV=1 (so MSYS2 leaves /v /t /d /f alone)
+    # and is silenced so the preamble never writes to the command's stdout/stderr
+    check p.count("MSYS_NO_PATHCONV=1 reg.exe add ") == 4
+    check p.count(">/dev/null 2>&1") == 4
     check p.endsWith("; ")

@@ -474,6 +474,27 @@ proc acceptThread(sh: ptr ProxyShared) {.thread.} =
 
 # ------------------------------------------------------------- public
 
+proc appendLe32Hex(dst: var string; v: uint32) =
+  for shift in [0'u32, 8, 16, 24]:
+    dst.add toHex((v shr shift) and 0xFF'u32, 2)
+
+proc defaultConnSettingsHex*(server, bypass: string; seq: uint32): string =
+  ## Build the WinINET/WinHTTP `Connections\DefaultConnectionSettings`
+  ## REG_BINARY blob (version 0x46, flags 0x03 = direct|manual proxy).
+  ## Windows 11 crypt32/WinHTTP reads this binary blob, not just the flat
+  ## `ProxyEnable`/`ProxyServer` values, so without it schannel CRL/OCSP
+  ## fetches bypass the proxy and die CRYPT_E_REVOCATION_OFFLINE.
+  result.appendLe32Hex(0x46'u32)
+  result.appendLe32Hex(seq)
+  result.appendLe32Hex(0x03'u32)
+  result.appendLe32Hex(uint32(server.len))
+  for ch in server:
+    result.add toHex(ord(ch), 2)
+  result.appendLe32Hex(uint32(bypass.len))
+  for ch in bypass:
+    result.add toHex(ord(ch), 2)
+  result.add repeat("00", 36)
+
 proc wallProxyRegPreamble*(port: uint16): string =
   ## The `reg.exe` lines a Windows fenced child runs before the user's
   ## own command, publishing the wall proxy as that user's
@@ -481,11 +502,16 @@ proc wallProxyRegPreamble*(port: uint16): string =
   ##
   ## Proxy-unaware TLS stacks need this: schannel (curl.exe, git over
   ## https, PowerShell) hands certificate validation to crypt32, which
-  ## fetches CRL/OCSP in its own WinHTTP session and reads only the
-  ## machine WinHTTP settings or the per-user Internet Settings key.
-  ## `http_proxy` in the environment never reaches it, so behind a
-  ## loopback-only fence the fetch dies CRYPT_E_REVOCATION_OFFLINE and
-  ## every https tool fails even though the proxy would allow the host.
+  ## fetches CRL/OCSP in its own WinHTTP session and reads only Windows
+  ## proxy configuration (`Connections\DefaultConnectionSettings` plus
+  ## `ProxyEnable`/`ProxyServer`). `http_proxy` in the environment never
+  ## reaches it, so behind a loopback-only fence the fetch dies
+  ## CRYPT_E_REVOCATION_OFFLINE and every https tool fails even though
+  ## the proxy would allow the host.
+  ##
+  ## Every `reg.exe` call sets `MSYS_NO_PATHCONV=1` so MSYS2/Git-Bash
+  ## leaves `/v`, `/t`, `/d`, `/f` untouched instead of rewriting them
+  ## into Windows filesystem paths.
   ##
   ## The write lands in HKCU, a real hive only when the child was
   ## logged on with its profile loaded (rtoken.spawnSandboxed does that
@@ -495,13 +521,20 @@ proc wallProxyRegPreamble*(port: uint16): string =
   ## cover the tools that honour them.
   const key = "'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\" &
               "Internet Settings'"
+  const connKey = "'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\" &
+                  "Internet Settings\\Connections'"
+  const bypass = "<local>"
   let server = "127.0.0.1:" & $port
-  result = "reg.exe add " & key & " /v ProxyEnable /t REG_DWORD /d 1 /f " &
-    ">/dev/null 2>&1; " &
-    "reg.exe add " & key & " /v ProxyServer /t REG_SZ /d '" & server &
-    "' /f >/dev/null 2>&1; " &
-    "reg.exe add " & key & " /v ProxyOverride /t REG_SZ /d '<local>' /f " &
-    ">/dev/null 2>&1; "
+  let blob = defaultConnSettingsHex(server, bypass, uint32(port))
+  result = "MSYS_NO_PATHCONV=1 reg.exe add " & key &
+    " /v ProxyEnable /t REG_DWORD /d 1 /f >/dev/null 2>&1; " &
+    "MSYS_NO_PATHCONV=1 reg.exe add " & key &
+    " /v ProxyServer /t REG_SZ /d '" & server & "' /f >/dev/null 2>&1; " &
+    "MSYS_NO_PATHCONV=1 reg.exe add " & key &
+    " /v ProxyOverride /t REG_SZ /d '" & bypass & "' /f >/dev/null 2>&1; " &
+    "MSYS_NO_PATHCONV=1 reg.exe add " & connKey &
+    " /v DefaultConnectionSettings /t REG_BINARY /d " & blob &
+    " /f >/dev/null 2>&1; "
 
 when defined(posix):
   proc listenUnix(path: string): SocketHandle =
