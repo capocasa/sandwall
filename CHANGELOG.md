@@ -7,6 +7,12 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Windows: the sandbox child is spawned without
+  `CREATE_BREAKAWAY_FROM_JOB` when the Job Object we live in does not
+  allow breakaway (PowerShell `Start-Process` leaves 3code in one).
+  CreateProcessWithLogonW rejected the flag with `ERROR_ACCESS_DENIED`
+  (error 5) before any child existed, so every sandboxed command failed.
+
 - Windows: `wallProxyRegPreamble` now prefixes every `reg.exe` call with
   `MSYS_NO_PATHCONV=1` (preventing MSYS2/Git-Bash from rewriting `/v`,
   `/t`, `/d`, `/f` into Windows paths) and writes the binary
