@@ -319,6 +319,12 @@ when defined(windows):
         let aceFlags = DWORD(cast[ptr uint8](cast[uint](ace) + 1)[])
         const inherBits = DWORD(CONTAINER_INHERIT_ACE) or
           DWORD(OBJECT_INHERIT_ACE)
+        # An inherited ACE is the parent's grant: the system recomputes it
+        # on every write, so it cannot be rewritten from here - narrowing
+        # the parent is what removes it - and counting it as broader would
+        # trigger a pointless subtree walk on every run.
+        const aceInherited = DWORD(0x10)
+        if (aceFlags and aceInherited) != 0: continue
         if (aceMask and not rights) != 0 or
             (aceFlags and inherBits) != (inheritance and inherBits):
           broader = true
