@@ -212,6 +212,24 @@ when defined(windows):
     # closest-first is irrelevant for grants; keep outermost-first
     result = reversed(result)
 
+  proc stampAncestors(root: string; sid: winlean.PSID; granted: seq[string]) =
+    ## Traverse grants for the profile ancestors of `root`, so the child
+    ## can reach it; an ancestor this run grants outright keeps its full
+    ## grant and is skipped.
+    ##
+    ## Every other ancestor is forced back to traverse-only. An ALLOW
+    ## stamp outlives the run (that is what keeps the second command
+    ## fast), so a run whose own root was a profile directory - 3code
+    ## started in `C:\Users\me` under the default policy's `allow .\` -
+    ## leaves that whole directory granted, inherited, for good. Left
+    ## alone, every later run in any project could read and write every
+    ## file under it, policy or no policy: the fence would be a no-op
+    ## over the entire profile. Narrowing also drops the inherited
+    ## copies the broad ACE left on the subtree.
+    for anc in ancestorsNeedGrant(root):
+      if anc.toLowerAscii in granted: continue
+      discard acl.ensureSidAceExact(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0))
+
   proc restrictImpl*(writable, read: openArray[string];
                      denied: openArray[string] = []) =
     ## Stamp ALLOW ACEs for the sandbox user SID on each writable root
@@ -221,9 +239,29 @@ when defined(windows):
     ## read, but a readonly path inside a private profile (Temp, home)
     ## is closed to the sandbox user without one. DENY ACEs for
     ## deny-narrowing are stamped for rollback after the run.
+    ##
+    ## Existing ACEs are brought back in line with this run's policy,
+    ## not just ORed onto the old ones: ALLOW stamps persist across runs
+    ## (re-stamping every root on every command would cost a subtree
+    ## walk each time), so a path granted writable by an earlier, wider
+    ## policy must be narrowed when the current one grants it less - see
+    ## stampAncestors for the case that matters.
     let norm = paths.normalize
     var seen: seq[string] = @[]
     let sid = sandboxUserSid()
+    # Roots this run grants outright (existing ones only: a missing path
+    # is never stamped), keyed for stampAncestors' narrowing skip.
+    var granted: seq[string] = @[]
+    for p in writable:
+      let n = norm(p)
+      if n.len == 0 or n == "\\": continue
+      if not dirExists(n) and not fileExists(n): continue
+      granted.add n.toLowerAscii
+    for p in read:
+      let n = norm(p)
+      if n.len == 0 or n == "\\": continue
+      if not dirExists(n) and not fileExists(n): continue
+      granted.add n.toLowerAscii
     for p in writable:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
@@ -238,22 +276,12 @@ when defined(windows):
       # allowed ancestor the create fails exactly as the deny intends.
       if not dirExists(n) and not fileExists(n): continue
       seen.add(key)
-      for anc in ancestorsNeedGrant(n):
-        # Skip the stamp when the traverse ACE is already there: a
-        # redundant SetNamedSecurityInfoW on a profile dir costs
-        # seconds (NTFS walks the subtree reconciling inheritable
-        # ACEs), and after the first run the ACE is always there.
-        if acl.hasSidAce(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0)):
-          continue
-        acl.stampAce(anc, sid, acl.grantAccess, DWORD(FILE_TRAVERSE),
-          inheritance = DWORD(0))
-      # Same skip as the ancestor / readonly loops: a redundant
-      # inherited FILE_ALL_ACCESS stamp walks the subtree and can
-      # take minutes under Defender. After the first run the ACE is
-      # already there.
-      if not acl.hasSidAce(n, sid, acl.FILE_ALL_ACCESS,
-          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT)):
-        acl.stampAce(n, sid, acl.grantAccess, acl.FILE_ALL_ACCESS)
+      stampAncestors(n, sid, granted)
+      # A redundant inherited FILE_ALL_ACCESS stamp walks the subtree
+      # and can take minutes under Defender; ensureSidAceExact writes
+      # only when the ACE is missing or narrower than this run asks.
+      discard acl.ensureSidAceExact(n, sid, acl.FILE_ALL_ACCESS,
+        DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
     for p in read:
       let n = norm(p)
       # A readonly rule for a path that does not exist (a policy guard
@@ -264,19 +292,29 @@ when defined(windows):
       if key in seen: continue
       if not dirExists(n) and not fileExists(n): continue
       seen.add(key)
-      for anc in ancestorsNeedGrant(n):
-        if acl.hasSidAce(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0)):
-          continue
-        acl.stampAce(anc, sid, acl.grantAccess, DWORD(FILE_TRAVERSE),
-          inheritance = DWORD(0))
-      # Skip the stamp when the read+execute ACE is already there (the
-      # same seconds-long NTFS walk as the ancestor check above).
-      if acl.hasSidAce(n, sid,
-          DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
-          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT)):
-        continue
-      acl.stampAce(n, sid, acl.grantAccess,
-        DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE))
+      stampAncestors(n, sid, granted)
+      # Same one-read skip, and the same narrowing to exactly
+      # read+execute: an earlier run that had this path as its project
+      # root granted it writable, and a read-only rule must take that
+      # back.
+      discard acl.ensureSidAceExact(n, sid,
+        DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
+        DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+    # The spawn hands this process's cwd to the child as its working
+    # directory, and that has to work even when no rule names it (a
+    # policy without `allow .\`, a launcher started outside its own
+    # project). CreateProcessWithLogonW refuses a working directory the
+    # new user cannot read with ERROR_DIRECTORY (267) - traverse alone
+    # is not enough - so stamp read+execute there, this directory only,
+    # no inheritance: it makes the cwd reachable and listable, never
+    # writable and never a grant for what is under it. A cwd that IS a
+    # root of this run keeps its own grant.
+    let cwd = norm(getCurrentDir())
+    if cwd.len > 0 and cwd != "\\" and dirExists(cwd) and
+        cwd.toLowerAscii notin granted:
+      discard acl.ensureSidAceExact(cwd, sid,
+        DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE), DWORD(0))
+      stampAncestors(cwd, sid, granted)
     for d in denied:
       let n = norm(d)
       if n.len == 0 or n == "\\": continue
@@ -465,8 +503,14 @@ when defined(windows):
       # for the rest of the process instead of failing the run.
       var logon: DWORD = if logonFlagsTried: logonFlagsCache
                          else: DWORD(LOGON_WITH_PROFILE)
+      let dbg = getEnv("SWDBG")
+      if dbg.len > 0:
+        stderr.writeLine("SWDBG cwd=" & getCurrentDir() & " flags=" & $flags &
+          " logon=" & $logon & " pwlen=" & $password.len &
+          " cmd=" & cmd.join(" ")[0 ..< min(200, cmd.join(" ").len)])
       if createProcessWithLogonW(userW, domW, pwW, logon, nil, cmdW, flags,
           cast[pointer](envW), cwdW, addr si, addr pi) == 0:
+        if dbg.len > 0: stderr.writeLine("SWDBG first attempt err=" & $getLastError())
         if not logonFlagsTried and logon != 0:
           if createProcessWithLogonW(userW, domW, pwW, 0'i32, nil, cmdW,
               flags, cast[pointer](envW), cwdW, addr si, addr pi) == 0:

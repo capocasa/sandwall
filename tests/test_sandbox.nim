@@ -87,6 +87,13 @@ proc sw(rules: string; cmd: string): string =
   ## A full sandwall CLI invocation line.
   sandwallExe().quoteShell & " " & rules.quoteShell & " -- " & cmd
 
+proc swIn(dir, rules, cmd: string): int =
+  ## A sandboxed run with `dir` as the working directory. The child's
+  ## cwd is this process's cwd, so it has to be somewhere the policy
+  ## lets the sandbox user reach - exactly as 3code runs it, from a
+  ## granted project root.
+  execCmdEx(sw(rules, cmd), workingDir = dir)[1]
+
 # --------------------------------------------------------------------------
 # CLI tests (shell out to the binary)
 
@@ -206,6 +213,37 @@ suite "sandwall CLI (sandboxed exec)":
       check: readFile(sub / "secret.txt") == "x"
 
   when defined(windows):
+    test "a parent granted by an earlier run is narrowed back to traverse":
+      # ALLOW stamps outlive the run (that is what keeps the next command
+      # fast), so a run whose own root was a profile directory - 3code
+      # started in the user's home, where the default policy's `allow .\`
+      # grants it - leaves that whole directory granted full-access and
+      # inherited, permanently. A later run rooted inside it must shrink
+      # that grant back to traverse, or the fence is a no-op over the
+      # whole profile: every command could read and write every file
+      # under it, policy or no policy.
+      backendGuard:
+        let parent = tempDir("stale-parent")
+        let proj = parent / "proj"
+        createDir(proj)
+        # The earlier, wider run: its root is the parent itself.
+        let wide = rulesFile("stale-wide", "allow " & parent & "\n")
+        discard swIn(parent, wide, redirectCmd(parent / "seed.txt"))
+        check: expectFile(parent / "seed.txt")
+        # ... and its inheritable ACE covers the subdirectory.
+        discard swIn(parent, wide, redirectCmd(proj / "inherited.txt"))
+        check: expectFile(proj / "inherited.txt")
+        # The narrower run: rooted at the subdirectory only.
+        let narrow = rulesFile("stale-narrow", "allow " & proj & "\n")
+        let escape = parent / "escape.txt"
+        let rc = swIn(proj, narrow, redirectCmd(escape))
+        check: rc != 0
+        check: not expectFile(escape)
+        # The narrow root itself still works, so the narrowing did not
+        # break the run it was protecting.
+        discard swIn(proj, narrow, redirectCmd(proj / "inside.txt"))
+        check: expectFile(proj / "inside.txt")
+
     test "host rules are accepted and fence egress (airgap)":
       # Loopback-hermetic: a rules file with a host rule must run the
       # child (the CLI must NOT reject host rules), hand it the proxy

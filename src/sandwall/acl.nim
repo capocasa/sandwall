@@ -289,6 +289,49 @@ when defined(windows):
           " (error " & $getLastError() & ")")
     writeDacl(path, newAcl)
 
+  proc ensureSidAceExact*(path: string; sid: PSID; rights: DWORD;
+      inheritance: DWORD): bool =
+    ## Make `sid`'s ALLOW ACEs on `path` grant exactly `rights` with
+    ## `inheritance`, and nothing more: add the ACE when it is missing,
+    ## and replace a broader grant an earlier run left behind (ALLOW
+    ## stamps outlive the run by design, so a root that was once granted
+    ## in full keeps granting it forever unless something shrinks it).
+    ## Only an ACE granting bits outside `rights`, or inheriting into
+    ## the subtree `rights` was not asked to cover, counts as broader: an
+    ## ACE whose mask is a subset of `rights` is left alone, so the
+    ## no-op case costs one DACL read and never the NTFS subtree walk a
+    ## redundant write triggers. Returns true when the DACL changed.
+    var oldDacl: PACL = nil
+    let sd = readDacl(path, addr oldDacl)
+    defer: localFree(sd)
+    var exact = false
+    var broader = false
+    if not oldDacl.isNil:
+      # ACL header AceCount(+4); ACE Mask(+4), AceFlags(+1), Sid(+8).
+      let aceCount = int(cast[ptr uint16](cast[uint](oldDacl) + 4)[])
+      for i in 0 ..< aceCount:
+        var ace: pointer = nil
+        if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
+        if cast[ptr uint8](cast[uint](ace) + 0)[] != 0: continue  # ALLOW only
+        let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
+        if not sameSid(aceSid, sid): continue
+        let aceMask = cast[ptr DWORD](cast[uint](ace) + 4)[]
+        let aceFlags = DWORD(cast[ptr uint8](cast[uint](ace) + 1)[])
+        const inherBits = DWORD(CONTAINER_INHERIT_ACE) or
+          DWORD(OBJECT_INHERIT_ACE)
+        if (aceMask and not rights) != 0 or
+            (aceFlags and inherBits) != (inheritance and inherBits):
+          broader = true
+        elif (aceMask and rights) == rights:
+          exact = true
+    if broader:
+      removeSidAces(path, sid)
+      stampAce(path, sid, grantAccess, rights, inheritance)
+      return true
+    if exact: return false
+    stampAce(path, sid, grantAccess, rights, inheritance)
+    true
+
 proc backendSupported*(): bool =
   when defined(windows): true else: false
 
