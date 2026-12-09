@@ -173,6 +173,11 @@ when defined(windows):
     if activeJob != 0:
       discard terminateJobObject(activeJob, 1'i32)
 
+  var breakawayDenied = false
+    ## Set when the Job we live in rejects CREATE_BREAKAWAY_FROM_JOB
+    ## (ERROR_ACCESS_DENIED, no child created). Every later spawn then
+    ## omits the flag instead of failing the same way.
+
   var logonFlagsTried = false
   var logonFlagsCache: DWORD = LOGON_WITH_PROFILE
     ## First spawn logs the sandbox user on with the profile loaded. The
@@ -491,10 +496,14 @@ when defined(windows):
       # forbids nested AssignProcessToJobObject. Without breakaway the
       # child is born into that Job, our assign fails or the child is
       # killed when the parent Job accounts for it. Isolated CPLW
-      # probes (no Job) spawn fine.
-      let flags = (if not envW.isNil:
+      # probes (no Job) spawn fine. A launcher can instead leave us in
+      # a Job that does NOT allow breakaway (PowerShell Start-Process),
+      # where the flag itself is a hard ERROR_ACCESS_DENIED before any
+      # child exists; there the child stays in that Job (nested jobs
+      # are fine on Win8+), so fall back to spawning without it.
+      let baseFlags = (if not envW.isNil:
         DWORD(CREATE_UNICODE_ENVIRONMENT) else: 0'i32) or
-        DWORD(CREATE_NO_WINDOW) or DWORD(CREATE_BREAKAWAY_FROM_JOB)
+        DWORD(CREATE_NO_WINDOW)
       # Prefer the profile load (the usual multi-hundred-ms CPLW tax):
       # it is what gives the child a usable HKCU, where crypt32/WinHTTP
       # look for the proxy that a proxy-unaware TLS stack (schannel)
@@ -504,24 +513,30 @@ when defined(windows):
       var logon: DWORD = if logonFlagsTried: logonFlagsCache
                          else: DWORD(LOGON_WITH_PROFILE)
       let dbg = getEnv("SWDBG")
-      if dbg.len > 0:
-        stderr.writeLine("SWDBG cwd=" & getCurrentDir() & " flags=" & $flags &
-          " logon=" & $logon & " pwlen=" & $password.len &
-          " cmd=" & cmd.join(" ")[0 ..< min(200, cmd.join(" ").len)])
-      if createProcessWithLogonW(userW, domW, pwW, logon, nil, cmdW, flags,
-          cast[pointer](envW), cwdW, addr si, addr pi) == 0:
-        if dbg.len > 0: stderr.writeLine("SWDBG first attempt err=" & $getLastError())
+      var breakaway = not breakawayDenied
+      while true:
+        let flags = baseFlags or
+          (if breakaway: DWORD(CREATE_BREAKAWAY_FROM_JOB) else: 0'i32)
+        if dbg.len > 0:
+          stderr.writeLine("SWDBG cwd=" & getCurrentDir() & " flags=" & $flags &
+            " logon=" & $logon & " pwlen=" & $password.len &
+            " cmd=" & cmd.join(" ")[0 ..< min(200, cmd.join(" ").len)])
+        if createProcessWithLogonW(userW, domW, pwW, logon, nil, cmdW, flags,
+            cast[pointer](envW), cwdW, addr si, addr pi) != 0:
+          break
+        let err = getLastError()
+        if dbg.len > 0:
+          stderr.writeLine("SWDBG attempt flags=" & $flags & " err=" & $err)
+        if breakaway and err == ERROR_ACCESS_DENIED:
+          breakaway = false
+          breakawayDenied = true
+          continue
         if not logonFlagsTried and logon != 0:
-          if createProcessWithLogonW(userW, domW, pwW, 0'i32, nil, cmdW,
-              flags, cast[pointer](envW), cwdW, addr si, addr pi) == 0:
-            raise newException(OSError,
-              "sandwall windows-user: CreateProcessWithLogonW failed (error " &
-              $getLastError() & ")")
           logon = 0
-        else:
-          raise newException(OSError,
-            "sandwall windows-user: CreateProcessWithLogonW failed (error " &
-            $getLastError() & ")")
+          continue
+        raise newException(OSError,
+          "sandwall windows-user: CreateProcessWithLogonW failed (error " &
+          $err & ")")
       if not logonFlagsTried:
         logonFlagsTried = true
         logonFlagsCache = logon

@@ -4,7 +4,8 @@
 ## run manually after scp'ing a fresh sandwall.exe:
 ##
 ##   nim c -o:sandwall.exe --os:windows --opt:none --debugger:native src/sandwall.nim
-##   scp sandwall.exe beck:
+##   nim c -o:jobwrap.exe --os:windows --opt:none tests/jobwrap.nim
+##   scp sandwall.exe jobwrap.exe beck:
 ##   tests/wincli.sh
 ##
 ## Expects ~/sandwallrc on the VM with at least one host rule (the
@@ -39,5 +40,12 @@ t "missing exe fails as not found" "failed: 2" \
 # complains about its own args, which proves CreateProcess worked).
 t "bare exe on PATH resolves and runs" "Invalid number of parameters" \
   "sandwall sandwallrc xcopy"
+
+# A Job Object without breakaway (the state PowerShell Start-Process
+# leaves 3code in) makes CreateProcessWithLogonW reject
+# CREATE_BREAKAWAY_FROM_JOB with ERROR_ACCESS_DENIED before any child
+# exists; the spawn must fall back to the plain flags, not fail.
+t "a no-breakaway Job does not fail the spawn" "job-ok" \
+  "jobwrap sandwall sandwallrc -- cmd /c echo job-ok"
 
 exit $fail
