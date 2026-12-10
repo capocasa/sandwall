@@ -50,6 +50,7 @@ when defined(windows):
   import std/[winlean, widestrs, strutils, syncio, algorithm]
   import ./acl
   import ./paths
+  import ./rules
   import ./wall/winuser
   import ./wall/quotecmd
   import ./wall/stdio
@@ -236,7 +237,8 @@ when defined(windows):
       discard acl.ensureSidAceExact(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0))
 
   proc restrictImpl*(writable, read: openArray[string];
-                     denied: openArray[string] = []) =
+                     denied: openArray[string];
+                     writableSelf, readSelf, deniedSelf: openArray[string]) =
     ## Stamp ALLOW ACEs for the sandbox user SID on each writable root
     ## (full access, inherited) and traverse-only ACEs on profile
     ## ancestors so the child can reach the root. `read` paths get an
@@ -244,6 +246,15 @@ when defined(windows):
     ## read, but a readonly path inside a private profile (Temp, home)
     ## is closed to the sandbox user without one. DENY ACEs for
     ## deny-narrowing are stamped for rollback after the run.
+    ##
+    ##
+    ## `writableSelf` / `readSelf` are the policy's one-level roots
+    ## (written without a trailing separator). An ACE without
+    ## inheritance grants the object itself and nothing under it - the
+    ## DACL equivalent of a Seatbelt `literal` - so the root and each
+    ## direct file entry in it are stamped that way, and the
+    ## directories in it are left alone. `deniedSelf` is a
+    ## non-inheriting DENY ACE on the path itself.
     ##
     ## Existing ACEs are brought back in line with this run's policy,
     ## not just ORed onto the old ones: ALLOW stamps persist across runs
@@ -305,6 +316,42 @@ when defined(windows):
       discard acl.ensureSidAceExact(n, sid,
         DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
         DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+    # One-level roots: the object itself plus the files directly in it,
+    # each stamped without inheritance (this object only). The skip list
+    # keeps a later one-level deny from being re-granted here.
+    var selfSkip: seq[string] = @[]
+    for d in denied:
+      let dn = norm(d)
+      if dn.len > 0: selfSkip.add dn
+    for d in deniedSelf:
+      let dn = norm(d)
+      if dn.len > 0: selfSkip.add dn
+    for p in writableSelf:
+      let n = norm(p)
+      if n.len == 0 or n == "\\": continue
+      for c in selfEntries(n, selfSkip):
+        let cn = norm(c)
+        if cn.len == 0 or cn == "\\": continue
+        if not dirExists(cn) and not fileExists(cn): continue
+        stampAncestors(cn, sid, granted)
+        discard acl.ensureSidAceExact(cn, sid, acl.FILE_ALL_ACCESS, DWORD(0))
+    for p in readSelf:
+      let n = norm(p)
+      if n.len == 0 or n == "\\": continue
+      for c in selfEntries(n, selfSkip):
+        let cn = norm(c)
+        if cn.len == 0 or cn == "\\": continue
+        if not dirExists(cn) and not fileExists(cn): continue
+        stampAncestors(cn, sid, granted)
+        discard acl.ensureSidAceExact(cn, sid,
+          DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE), DWORD(0))
+    for d in deniedSelf:
+      let dn = norm(d)
+      if dn.len == 0 or dn == "\\": continue
+      if not dirExists(dn) and not fileExists(dn): continue
+      acl.stampAce(dn, sid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
+      denyStamped.add dn
+
     # The spawn hands this process's cwd to the child as its working
     # directory, and that has to work even when no rule names it (a
     # policy without `allow .\`, a launcher started outside its own

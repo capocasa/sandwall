@@ -76,7 +76,10 @@ proc quote(s: string): string =
   result.add('"')
 
 proc buildProfile*(writable, read: openArray[string];
-                  denied: openArray[string] = []; egress = true): string =
+                  denied: openArray[string] = [];
+                  writableSelf, readSelf, deniedSelf:
+                    openArray[string] = [];
+                  egress = true): string =
   ## Assemble the TinyScheme profile. Order is: (deny default), baseline read
   ## allows, caller write allows, caller read allows, then per-policy deny
   ## narrowing. Seatbelt evaluates last-match-wins, so the grammar's own
@@ -202,6 +205,34 @@ proc buildProfile*(writable, read: openArray[string];
   for p in rpaths:
     result.add("(allow process-exec file-read*\n  (subpath " & quote(p) & "))\n")
 
+  # One-level roots (no trailing separator in the policy): the path
+  # itself and the files directly in it, never the subtree. Seatbelt's
+  # `literal` filter names exactly one vnode, so enumerating the direct
+  # file entries expresses the rule exactly - `subpath` would open the
+  # directories in it as well. Denies come last, so a later one-level
+  # deny is subtracted from the enumeration.
+  var selfDeniedN: seq[string] = @[]
+  for d in deniedSelf:
+    let n = privatize(paths.normalize(d))
+    if n.len > 0 and not selfDeniedN.contains(n): selfDeniedN.add(n)
+  let selfSkip = deniedN & selfDeniedN
+  for w in writableSelf:
+    let n = privatize(paths.normalize(w))
+    if n.len == 0: continue
+    for c in selfEntries(n, selfSkip):
+      let cn = privatize(paths.normalize(c))
+      if cn.len == 0: continue
+      result.add("(allow process-exec file-write* file-read*\n  (literal " &
+                 quote(cn) & "))\n")
+  for p in readSelf:
+    let n = privatize(paths.normalize(p))
+    if n.len == 0: continue
+    for c in selfEntries(n, selfSkip):
+      let cn = privatize(paths.normalize(c))
+      if cn.len == 0: continue
+      result.add("(allow process-exec file-read*\n  (literal " & quote(cn) &
+                 "))\n")
+
   # Unix sockets ride the same grants, as network ops no file rule
   # reaches: dotnet's diagnostic sockets and MSBuild's worker nodes
   # bind AF_UNIX sockets under the temp dir, tsx/VS Code IPC under
@@ -249,6 +280,13 @@ proc buildProfile*(writable, read: openArray[string];
     result.add("\n  (literal " & quote(d) & "))\n")
     result.add("(deny network-bind (local unix-socket\n  (subpath " & quote(d) & ")))\n")
     result.add("(deny network-outbound (remote unix-socket\n  (subpath " & quote(d) & ")))\n")
+  # A one-level deny closes the path itself only, so it is a literal
+  # deny: the directories inside it keep whatever the rules above gave
+  # them (`deny ~` leaves the home dir's subdirectories unmentioned).
+  for d in selfDeniedN:
+    result.add("(deny process-exec file-write* file-read* file-read-metadata\n  (literal " & quote(d) & "))\n")
+    result.add("(deny network-bind (local unix-socket\n  (literal " & quote(d) & ")))\n")
+    result.add("(deny network-outbound (remote unix-socket\n  (literal " & quote(d) & ")))\n")
 
   if not egress:
     # Network fence: permit loopback only, so the sandbox can reach the
@@ -271,7 +309,9 @@ proc backendSupported*(): bool = true
 proc backendName*(): string = "seatbelt"
 
 proc restrictImpl*(writable, read: openArray[string];
-                    denied: openArray[string] = []; egress = true) =
+                    denied: openArray[string];
+                    writableSelf, readSelf, deniedSelf: openArray[string];
+                    egress = true) =
   ## Confine the calling thread via a Seatbelt profile. Writable paths get
   ## full access, read paths get read + execute (via the file-read* allow on
   ## system dirs that makes exec work), everything else is denied. With
@@ -283,7 +323,8 @@ proc restrictImpl*(writable, read: openArray[string];
   if init.isNil:
     raise newException(OSError,
       "sandwall: seatbelt unavailable (sandbox_init_with_parameters not found)")
-  let profile = buildProfile(writable, read, denied, egress)
+  let profile = buildProfile(writable, read, denied,
+                             writableSelf, readSelf, deniedSelf, egress)
   var errbuf: cstring = nil
   let r = init(profile.cstring, 0'u64, nil, addr errbuf)
   if r != 0:

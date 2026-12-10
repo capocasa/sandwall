@@ -110,9 +110,14 @@ else:
 
 template runSandboxed*(writable: openArray[string]; cmd: openArray[string];
                         read: openArray[string] = [];
-                        denied: openArray[string] = []): ExitCode =
+                        denied: openArray[string] = [];
+                        writableSelf: openArray[string] = [];
+                        readSelf: openArray[string] = [];
+                        deniedSelf: openArray[string] = []): ExitCode =
   ## One-shot helper. Restricts to `writable` (full access) plus `read`
-  ## (read+execute only) and runs `cmd`, returning its exit code.
+  ## (read+execute only) and runs `cmd`, returning its exit code. The
+  ## `*Self` lists are the one-level roots: the path itself plus the
+  ## files directly in it, never the subtree.
   ##
   ## On posix: fork, in the child `restrict` then `exec`, in the parent
   ## `wait`. The parent keeps running unrestricted.
@@ -123,13 +128,13 @@ template runSandboxed*(writable: openArray[string]; cmd: openArray[string];
   ## whole sandbox takes effect at spawn time in the child.
   block:
     when defined(windows):
-      restrict(writable, read, denied)
+      restrict(writable, read, denied, writableSelf, readSelf, deniedSelf)
       spawnSandboxedAndWait(cmd)
     else:
       let pid = forkNimbox()
       if pid == 0:
         try:
-          restrict(writable, read, denied)
+          restrict(writable, read, denied, writableSelf, readSelf, deniedSelf)
           exec(cmd)
         except CatchableError as e:
           stderr.writeLine("sandwall child: " & e.msg)

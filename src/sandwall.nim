@@ -165,7 +165,10 @@ filesystem policy are enforced with no setup step.
       # absent, the child has open network (accepted degrade).
       try:
         return int(runSandboxed(r.writable, cmd, read = r.readonly,
-                                denied = r.denied))
+                                denied = r.denied,
+                                writableSelf = r.writableSelf,
+                                readSelf = r.readonlySelf,
+                                deniedSelf = r.deniedSelf))
       except CatchableError as e:
         stderr.writeLine("sandwall: " & e.msg)
         return 127

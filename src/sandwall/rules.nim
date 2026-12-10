@@ -20,6 +20,30 @@
 ## after it), so hostnames that begin with the same letters
 ## (`deny.corp.internal`) stay host rules.
 ##
+## Depth, by trailing separator:
+##
+##   ./     the project dir AND everything under it
+##   .      the project dir itself and the files directly in it; the
+##          directories in it are not covered
+##   /      every directory (the root itself has no "no subdirs" form)
+##   /home  the home dir itself and the files directly in it
+##   /home/ the home dir and everything under it
+##
+## So `ask /` + `deny ~` denies the home dir itself while the
+## directories in it stay merely unmentioned (ask), and `ask /` +
+## `allow ~` lets a tool read the files sitting in the home dir without
+## opening the directories in it. A rule without a trailing separator
+## covers the path it names plus the entries directly inside it that are
+## not directories (a candidate that does not exist yet counts as a
+## file); a rule with one covers the whole subtree. A bare access word
+## with no target is the project dir itself, one level, like `.`.
+##
+## Path rules are matched in-process (`checkPath`). The OS backends
+## express one-level grants by granting the path itself plus each direct
+## file entry (see `selfEntries`); what no kernel primitive can express -
+## "create or delete in this directory but not under its subdirectories"
+## - stays denied there.
+##
 ## Target classification, by first character:
 ##
 ##   /            absolute path (POSIX), or all drives on Windows
@@ -29,7 +53,7 @@
 ##   ~            home-dir path (~/ or ~\)
 ##   .            path relative to the project dir (`./foo` or `.\foo`);
 ##                a bare access word with no target means the project dir
-##                itself
+##                itself (one level, like `.`)
 ##   (else)       host rule: hostname, IPv4, or IPv6 address, with an
 ##                optional :port suffix (host:443, [::1]:8080). No port
 ##                means all ports (stored as port 0). A bare word is a
@@ -47,8 +71,9 @@
 ## `/c/...`) are accepted on input and path matching/deduplication is
 ## case-insensitive.
 ##
-## Rules run top-to-bottom; for paths, the last rule whose root covers a
-## concrete path wins. Anything unmentioned is denied.
+## Rules run top-to-bottom; for paths, the last rule that covers a
+## concrete path wins (`covers`: the root itself or, for a one-level
+## rule, a direct entry). Anything unmentioned is denied.
 ##
 ## Host rules are the seam for the network wall: `resolve` collects
 ## them and `restrict` enforces them (hostname-allowlist proxy behind a
@@ -75,6 +100,13 @@ type
   Rule* = object
     access*: AccessKind
     hidden*: bool      ## Guard rules: enforced, but not rendered
+    selfOnly*: bool    ## Path rule written without a trailing separator:
+                       ## covers `path` plus the direct non-directory
+                       ## entries in it (`covers`), never the subtree.
+                       ## False (the default) is the subtree, which is
+                       ## what every rule constructed in code wants and
+                       ## what the policy file spells with a trailing
+                       ## separator.
     case kind*: RuleKind
     of rkPath:
       path*: string        ## canonical absolute path
@@ -93,6 +125,16 @@ type
       ## backends that only see those lists would wrongly allow them;
       ## the backends enforce them on top (Seatbelt/Windows subtract
       ## natively, Linux bind-masks them in a mount namespace).
+    writableSelf*: seq[string]
+    readonlySelf*: seq[string]
+    deniedSelf*: seq[string]
+      ## The one-level half of the same three lists: rules written
+      ## without a trailing separator. They cover the path and the
+      ## direct non-directory entries in it, so they cannot ride the
+      ## subtree lists (a kernel root there grants everything beneath).
+      ## The backends grant the object itself plus each direct file
+      ## entry, and `deniedSelf` keeps a later one-level deny from
+      ## re-granting what the enumeration would otherwise hand out.
     hosts*: seq[Rule]
 
 # ---------------------------------------------------------------- classification
@@ -186,13 +228,15 @@ proc classifyTarget*(rest: string): RuleKind =
 
 # ---------------------------------------------------------------- paths
 
-func formatWindowsPolicyPath*(resolved, projectDir, homeDir: string): string =
+func formatWindowsPolicyPath*(resolved, projectDir, homeDir: string;
+                              selfOnly = true): string =
   ## Format a cleaned absolute Windows path in canonical Windows policy
-  ## form: `*:\` for the universal root (`/` or `\`), `.\` / `.\sub`
-  ## under `projectDir`, `~` / `~\sub` under `homeDir`, else native
-  ## `C:\...` (uppercase drive letter) or UNC `\\server\share\...`.
-  ## Prefix checks are case-insensitive so `/c/users/me/foo` still
-  ## contracts to `~\foo`.
+  ## form: `*:\` for the universal root (`/` or `\`), `.` / `.\sub`
+  ## (or `.\` for the subtree form) under `projectDir`, `~` / `~\sub`
+  ## under `homeDir`, else native `C:\...` (uppercase drive letter) or
+  ## UNC `\\server\share\...`. `selfOnly` drops the trailing separator
+  ## (the one-level form). Prefix checks are case-insensitive so
+  ## `/c/users/me/foo` still contracts to `~\foo`.
   var p = msysDrivePath(resolved).replace('/', '\\')
   if p.len == 0:
     return ""
@@ -201,27 +245,28 @@ func formatWindowsPolicyPath*(resolved, projectDir, homeDir: string): string =
   if p.len >= 2 and p[0] in {'a'..'z'} and p[1] == ':':
     p[0] = p[0].toUpperAscii
   let pLow = p.toLowerAscii
+  let tail = if selfOnly: "" else: "\\"
   var proj = msysDrivePath(projectDir).replace('/', '\\')
   while proj.len > 3 and proj[^1] == '\\':
     proj.setLen(proj.len - 1)
   if proj.len > 0:
     let projLow = proj.toLowerAscii
     if pLow == projLow:
-      return ".\\"
+      return "." & tail
     let projPrefix = if projLow.endsWith('\\'): projLow else: projLow & "\\"
     if pLow.len > projPrefix.len and pLow.startsWith(projPrefix):
-      return ".\\" & p[projPrefix.len .. ^1]
+      return ".\\" & p[projPrefix.len .. ^1] & tail
   var home = msysDrivePath(homeDir).replace('/', '\\')
   while home.len > 3 and home[^1] == '\\':
     home.setLen(home.len - 1)
   if home.len > 1:
     let homeLow = home.toLowerAscii
     if pLow == homeLow:
-      return "~"
+      return "~" & tail
     let homePrefix = if homeLow.endsWith('\\'): homeLow else: homeLow & "\\"
     if pLow.len > homePrefix.len and pLow.startsWith(homePrefix):
-      return "~\\" & p[homePrefix.len .. ^1]
-  p
+      return "~\\" & p[homePrefix.len .. ^1] & tail
+  p & tail
 
 func pathRuleKey*(p: string): string =
   ## Canonical lookup key for comparing and deduplicating path rules.
@@ -238,6 +283,53 @@ func pathRuleKey*(p: string): string =
       s.toLowerAscii
   else:
     p
+
+func isImmediateChild*(path, root: string): bool =
+  ## True when `path` sits exactly one level inside `root` (both cleaned
+  ## absolute, separator-tolerant on Windows). `root` itself is not a
+  ## child of itself, and a grandchild is not immediate.
+  if root.len == 0 or path.len <= root.len: return false
+  when defined(windows):
+    var p = msysDrivePath(path).replace('/', '\\')
+    var r = msysDrivePath(root).replace('/', '\\')
+    while p.len > 3 and p[^1] == '\\': p.setLen(p.len - 1)
+    while r.len > 3 and r[^1] == '\\': r.setLen(r.len - 1)
+    if p.len <= r.len: return false
+    if not p.toLowerAscii.startsWith(r.toLowerAscii): return false
+    var i = r.len
+    if r[^1] != '\\':
+      if p[i] != '\\': return false
+      inc i
+    i < p.len and p.find('\\', i) < 0
+  else:
+    if not path.startsWith(root): return false
+    var i = root.len
+    if root[^1] != DirSep:
+      if path[i] != DirSep: return false
+      inc i
+    i < path.len and path.find(DirSep, i) < 0
+
+proc selfEntries*(dir: string; skip: openArray[string] = []): seq[string] =
+  ## The entries `dir` covers one level deep: the path itself, plus every
+  ## direct entry that is not a directory (`a/` owns the names in `a`,
+  ## not the directories in it - their contents are the next level).
+  ## Paths in `skip` (deny-narrowed ones) are left out, so a one-level
+  ## grant never re-grants what a later rule closed. Used by the OS
+  ## backends, which cannot express "this directory, one level" any
+  ## other way: a kernel root on a directory is always the whole
+  ## subtree. A `dir` that is not an existing directory yields just
+  ## itself (a file rule is already exact).
+  result = @[dir]
+  if not dirExists(dir): return
+  try:
+    for kind, path in walkDir(dir, relative = false):
+      if kind in {pcDir, pcLinkToDir}: continue
+      var covered = false
+      for s in skip:
+        if s.len > 0 and isPathUnder(path, s): covered = true; break
+      if not covered: result.add path
+  except CatchableError:
+    discard
 
 proc canonicalForDisplay(p: string): string =
   ## Symlink-resolved form for display contraction only. macOS returns
@@ -270,12 +362,17 @@ proc canonicalForDisplay(p: string): string =
     dir = head.normalizedPath
   p
 
-proc contractPath*(path, projectDir: string): string =
+proc contractPath*(path, projectDir: string; selfOnly = true): string =
   ## The policy-file form of an absolute cleaned path: under
-  ## `projectDir` as `./name` (`./` for the project dir itself; `.\name`
-  ## and `.\` on Windows), under home as `~/...` (`~\...` on Windows),
-  ## universal root as `/` (`*:\` on Windows), else absolute.
-  ## Display and append only; internal rule storage stays absolute.
+  ## `projectDir` as `./name` (`.` / `./` for the project dir itself;
+  ## `.\name` and `.` / `.\` on Windows), under home as `~/...` (`~\...`
+  ## on Windows), universal root as `/` (`*:\` on Windows), else
+  ## absolute. `selfOnly` (the default) emits the rule without a
+  ## trailing separator, the one-level form that names the path itself;
+  ## pass false for the subtree form, which carries the separator. The
+  ## universal root is always written with its separator - "every
+  ## directory" has no one-level spelling. Display and append only;
+  ## internal rule storage stays absolute.
   when defined(windows):
     if path.len == 0: return ""
     let p =
@@ -285,7 +382,7 @@ proc contractPath*(path, projectDir: string): string =
         canonicalForDisplay(msysDrivePath(path).normalizedPath)
     let proj = canonicalForDisplay(msysDrivePath(projectDir).normalizedPath)
     let home = canonicalForDisplay(getHomeDir().normalizedPath)
-    formatWindowsPolicyPath(p, proj, home)
+    formatWindowsPolicyPath(p, proj, home, selfOnly)
   else:
     let proj = projectDir.normalizedPath
     let pathC = canonicalForDisplay(path)
@@ -293,16 +390,18 @@ proc contractPath*(path, projectDir: string): string =
     # The policy file is portable text: the separator in the emitted
     # form is always '/', on POSIX (normalizePolicyPath accepts both
     # when parsing back).
-    if pathC == projC: return "./"
+    let tail = if selfOnly: "" else: "/"
+    if path.len > 0 and isFilesystemRoot(pathC): return "/"
+    if pathC == projC: return "." & tail
     if pathC.len > projC.len and pathC.startsWith(projC & DirSep):
-      return "./" & (pathC[projC.len + 1 .. ^1]).replace(DirSep, '/')
+      return "./" & (pathC[projC.len + 1 .. ^1]).replace(DirSep, '/') & tail
     let home = getHomeDir().normalizedPath
     if home.len > 1 or (home.len == 1 and home != $DirSep):
-      if path == home: return "~"
+      if path == home: return "~" & tail
       if path.len > home.len and
           path.startsWith(home & DirSep):
-        return "~/" & (path[home.len + 1 .. ^1]).replace(DirSep, '/')
-    path.replace(DirSep, '/')
+        return "~/" & (path[home.len + 1 .. ^1]).replace(DirSep, '/') & tail
+    path.replace(DirSep, '/') & tail
 
 proc normalizePolicyPath*(p: string; projectDir: string): string =
   ## Resolve a policy path target to an absolute, cleaned form. An empty
@@ -342,6 +441,38 @@ proc normalizePolicyPath*(p: string; projectDir: string): string =
 
 # ---------------------------------------------------------------- parsing
 
+proc splitTargetDepth*(rest: string): tuple[target: string, selfOnly: bool] =
+  ## Split a policy target into its text and its depth, which the
+  ## trailing separator decides: `./`, `~/`, `/home/` cover the subtree,
+  ## `.`, `~`, `/home` cover the path and the entries directly inside
+  ## it, and `/` (the universal root, which has no one-level form)
+  ## covers everything. The bare access word is the project dir, one
+  ## level (`selfOnly`), matching what an empty target normalized to.
+  ## A trailing separator on a host target is meaningless and simply
+  ## stripped; a Windows drive root keeps its own (`C:\` is a root, not
+  ## the relative `C:`).
+  var t = rest.strip()
+  result.selfOnly = true
+  result.target = t
+  if t.len == 0 or t[^1] notin {'/', '\\'}:
+    return
+  result.selfOnly = false
+  while t.len > 1 and t[^1] in {'/', '\\'}:
+    if t.len == 3 and t[1] == ':' and t[0] in {'A'..'Z', 'a'..'z'}:
+      break
+    t.setLen(t.len - 1)
+  result.target = t
+
+proc pathTargetDepth*(target, projectDir: string):
+    tuple[path: string, selfOnly: bool] =
+  ## The canonical absolute path a policy target names, plus its depth.
+  ## A filesystem root (`/`, `*:\`, `C:\`) has no one-level form - it
+  ## means "every directory" - so it is always the subtree form, however
+  ## it was spelled.
+  let (tgt, selfOnly) = splitTargetDepth(target)
+  let p = normalizePolicyPath(tgt, projectDir)
+  (p, selfOnly and not isFilesystemRoot(p))
+
 proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
   ## Parse policy DSL text into ordered rules. Blank lines and `#`
   ## comments are skipped. Unrecognised verbs, bad hosts, and bad ports
@@ -364,12 +495,14 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
     else: rest = line
     if rest.len == 0:
       rest = line[first.len .. ^1].strip()
-    if classifyTarget(rest) == rkPath:
-      result.add Rule(access: access, kind: rkPath,
-                      path: normalizePolicyPath(rest, projectDir))
+    let (target, _) = splitTargetDepth(rest)
+    if classifyTarget(target) == rkPath:
+      let (path, oneLevel) = pathTargetDepth(rest, projectDir)
+      result.add Rule(access: access, kind: rkPath, selfOnly: oneLevel,
+                      path: path)
     else:
       try:
-        let (host, port) = parseHost(rest)
+        let (host, port) = parseHost(target)
         result.add Rule(access: access, kind: rkHost,
                         host: host, port: port)
       except ValueError:
@@ -383,13 +516,29 @@ proc loadPolicy*(path: string; projectDir: string): seq[Rule] =
 
 # ---------------------------------------------------------------- queries
 
+proc covers*(r: Rule; path: string): bool =
+  ## Whether path rule `r` decides `path`: a subtree rule covers its
+  ## root and everything under it, a one-level rule covers the path it
+  ## names plus the entries directly inside it that are not directories.
+  ## That is what makes `ask /` + `deny ~` deny the home dir while the
+  ## directories in it stay merely unmentioned, and `ask /` + `allow ~`
+  ## reach the files sitting in the home dir without opening the
+  ## directories there. A candidate that does not exist yet counts as a
+  ## file: `allow ~` covers a `~/notes.txt` about to be created. Host
+  ## rules never cover paths.
+  if r.kind != rkPath: return false
+  if not isPathUnder(path, r.path): return false
+  if not r.selfOnly: return true
+  if pathRuleKey(path) == pathRuleKey(r.path): return true
+  isImmediateChild(path, r.path) and not dirExists(path)
+
 proc checkPath*(rules: openArray[Rule]; path: string): AccessKind =
   ## Effective access for a concrete absolute `path`: the last path rule
-  ## whose root covers it wins. Deny when nothing covers the path, which
-  ## is the safe default. Host rules never affect paths.
+  ## that covers it wins. Deny when nothing covers the path, which is
+  ## the safe default. Host rules never affect paths.
   result = akDeny
   for r in rules:
-    if r.kind == rkPath and isPathUnder(path, r.path):
+    if covers(r, path):
       result = r.access
 
 proc resolve*(rules: openArray[Rule]): Resolved =
@@ -404,13 +553,18 @@ proc resolve*(rules: openArray[Rule]): Resolved =
   var latest: Table[string, AccessKind]
   var lastIndex: Table[string, int]
   var pathForKey: Table[string, string]
+  var selfOnlyForKey: Table[string, bool]
   var order: seq[string]
   for i, r in rules:
     case r.kind
     of rkPath:
-      let key = "\x01" & pathRuleKey(r.path)
+      # The depth is part of a rule's identity: `deny ~` and `deny ~/`
+      # are different rules, and the later one does not replace the
+      # earlier one for the paths only it covers.
+      let key = "\x01" & pathRuleKey(r.path) & (if r.selfOnly: "\x02" else: "")
       if key notin latest: order.add key
       pathForKey[key] = r.path
+      selfOnlyForKey[key] = r.selfOnly
       latest[key] = r.access
       lastIndex[key] = i
     of rkHost:
@@ -433,9 +587,18 @@ proc resolve*(rules: openArray[Rule]): Resolved =
                               port: uint16(parseUInt(key[c + 1 .. ^1])))
     else:
       let p = pathForKey[k]
+      # "One level" only means anything for a directory: a file has no
+      # entries, so its one-level form is the plain path rule and rides
+      # the subtree lists, where every backend already handles files
+      # exactly and where a deny still cancels a baseline grant.
+      let selfOnly = selfOnlyForKey[k] and dirExists(p)
       case latest[k]
-      of akWritable: result.writable.add p
-      of akReadOnly: result.readonly.add p
+      of akWritable:
+        if selfOnly: result.writableSelf.add p
+        else: result.writable.add p
+      of akReadOnly:
+        if selfOnly: result.readonlySelf.add p
+        else: result.readonly.add p
       of akDeny, akAsk:
         # A deny (and an ask, which denies until the consumer's user
         # approves and rewrites the policy) needs compensating
@@ -450,20 +613,34 @@ proc resolve*(rules: openArray[Rule]): Resolved =
         var superseded = false
         for j in lastIndex[k] + 1 ..< rules.len:
           let rr = rules[j]
-          if rr.kind == rkPath and
-              rr.access in {akWritable, akReadOnly} and
-              isPathUnder(p, rr.path):
+          if rr.access in {akWritable, akReadOnly} and covers(rr, p):
             superseded = true
             break
         if superseded: continue
+        # One-level roots grant their entries one by one in the
+        # backends, so a deny on the root or on a direct entry of it
+        # must ride along as a one-level deny - as a subtree deny it
+        # would mask everything beneath, which the policy left open.
+        var narrowed = false
         for w in result.writable:
-          if isPathUnder(p, w): result.denied.add p; break
-        if p notin result.denied:
+          if isPathUnder(p, w): narrowed = true; break
+        if not narrowed:
           for ro in result.readonly:
-            if isPathUnder(p, ro): result.denied.add p; break
-        if p notin result.denied:
+            if isPathUnder(p, ro): narrowed = true; break
+        if not narrowed:
           for b in baselineRead:
-            if isPathUnder(p, b): result.denied.add p; break
+            if isPathUnder(p, b): narrowed = true; break
+        if not narrowed:
+          for w in result.writableSelf:
+            if isPathUnder(p, w) or isImmediateChild(p, w):
+              narrowed = true; break
+          if not narrowed:
+            for ro in result.readonlySelf:
+              if isPathUnder(p, ro) or isImmediateChild(p, ro):
+                narrowed = true; break
+        if not narrowed: continue
+        if selfOnly: result.deniedSelf.add p
+        else: result.denied.add p
 
 proc renderPolicy*(rules: openArray[Rule];
                    projectDir = ""): string =
@@ -489,7 +666,7 @@ proc renderPolicy*(rules: openArray[Rule];
     case r.kind
     of rkPath:
       let p =
-        if projectDir.len > 0: contractPath(r.path, projectDir)
+        if projectDir.len > 0: contractPath(r.path, projectDir, r.selfOnly)
         else:
           when defined(windows):
             if r.path == "\\" or r.path == "/" or isWinAllDrivesTarget(r.path):
@@ -517,16 +694,26 @@ proc replaceAccess*(text, target, verb: string;
   ## string match or a bare verb (the project dir) when `target` is
   ## empty. Lines that fail to parse keep their place, untouched.
   let cmpPaths = projectDir.len > 0
-  let targetKey =
-    if classifyTarget(target) == rkPath:
-      if cmpPaths: ("\x01", pathRuleKey(normalizePolicyPath(target, projectDir)))
-      else: ("\x01", target)
+  # The depth is part of a rule's identity: `allow ./x` (one level) and
+  # `allow ./x/` (subtree) are different rules, so flipping one never
+  # strips the other.
+  proc keyOf(t: string): tuple[kind: char, key: string] =
+    let (tgt, _) = splitTargetDepth(t)
+    let depth = if splitTargetDepth(t).selfOnly: "" else: "\x02"
+    if classifyTarget(tgt) == rkPath:
+      if cmpPaths:
+        let oneLevel = pathTargetDepth(t, projectDir).selfOnly
+        let mark = if oneLevel: "" else: "\x02"
+        ('\x01', pathRuleKey(normalizePolicyPath(tgt, projectDir)) & mark)
+      else:
+        ('\x01', tgt & depth)
     else:
       try:
-        let (h, p) = parseHost(target)
-        ("\x00", h & ":" & $p)
+        let (h, p) = parseHost(tgt)
+        ('\x00', h & ":" & $p)
       except ValueError:
-        ("\x00", "\x01" & target)  # unparseable: can never match a rule
+        ('\x00', "\x01" & tgt)  # unparseable: can never match a rule
+  let targetKey = keyOf(target)
   var lines = text.splitLines
   # splitLines yields a phantom empty tail for newline-terminated text;
   # drop it or it would round-trip into a growing stack of blank lines.
@@ -540,16 +727,7 @@ proc replaceAccess*(text, target, verb: string;
     var rest = ""
     if first in ["allow", "deny", "readonly", "ask"]:
       rest = line[first.len .. ^1].strip()
-      let ruleKey =
-        if classifyTarget(rest) == rkPath:
-          if cmpPaths: ("\x01", pathRuleKey(normalizePolicyPath(rest, projectDir)))
-          else: ("\x01", rest)
-        else:
-          try:
-            let (h, p) = parseHost(rest)
-            ("\x00", h & ":" & $p)
-          except ValueError:
-            ("\x00", "\x01" & rest)
+      let ruleKey = keyOf(rest)
       if ruleKey == targetKey:
         continue  # superseded: the new rule at the end replaces it
     result.add raw & "\n"
@@ -560,7 +738,11 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
   ## Add a rule to `policyFile`. With a non-empty `projectDir` (the
   ## normal case), a path `target` is normalized to the portable file
   ## form first: `/proj/dir/foo` writes as `./foo`, the project dir
-  ## itself as `./`, home paths as `~/...`. Earlier rules for
+  ## itself as `.` (`./` for the subtree form), home paths as `~/...`.
+  ## The depth the caller wrote is kept: a target with a trailing
+  ## separator writes the subtree form, without one the one-level form,
+  ## so an approved ask writes `allow ~/dir` (the directory, not its
+  ## subdirectories) or the file itself. Earlier rules for
   ## the same target are stripped, so flipping allow -> deny (or back)
   ## moves the rule to the end instead of stacking duplicates; other
   ## targets keep their order. Host targets pass through unchanged.
@@ -573,7 +755,8 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
     of akAsk: "ask"
   var t = target
   if projectDir.len > 0 and classifyTarget(t) == rkPath and t.len > 0:
-    t = contractPath(normalizePolicyPath(t, projectDir), projectDir)
+    let (path, oneLevel) = pathTargetDepth(t, projectDir)
+    t = contractPath(path, projectDir, oneLevel)
   try:
     let text = if fileExists(policyFile): readFile(policyFile) else: ""
     writeFile(policyFile, replaceAccess(text, t, word, projectDir))

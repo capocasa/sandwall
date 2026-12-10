@@ -102,7 +102,7 @@ suite "sandwall CLI (sandboxed exec)":
     backendGuard:
       let a = tempDir("cli-a")
       let d = tempDir("cli-d")
-      let rules = rulesFile("a", "allow " & a & "\n")
+      let rules = rulesFile("a", "allow " & a & "/\n")
       # the allowed write runs in one invocation, the denied in another,
       # because a failing redirect makes the shell exit nonzero.
       discard execCmd(sw(rules, redirectCmd(a / "x.txt")))
@@ -111,11 +111,27 @@ suite "sandwall CLI (sandboxed exec)":
       check: rcDenied != 0
       check: not expectFile(d / "y.txt")
 
+  test "one-level allow reaches the files in a dir, not its subdirs":
+    # `allow <dir>` (no trailing separator) is the one-level form: the
+    # directory itself plus the files directly in it. A subdirectory in
+    # it is not covered, which is what keeps an approved ask from
+    # granting a whole tree.
+    backendGuard:
+      let a = tempDir("onelevel")
+      writeFile(a / "in.txt", "in")
+      createDir(a / "sub")
+      writeFile(a / "sub" / "deep.txt", "deep")
+      let rules = rulesFile("onelevel", "ask /\nallow " & a & "\n")
+      check: execCmd(sw(rules, "cat " & (a / "in.txt").quoteShell)) == 0
+      check: execCmd(sw(rules, "cat " & (a / "sub" / "deep.txt").quoteShell)) != 0
+      # the directory itself is listable: the rule names it
+      check: execCmd(sw(rules, "ls " & a.quoteShell)) == 0
+
   # posix-only: targets /usr/bin, which has no Windows analogue.
   when not defined(windows):
     test "cannot modify system dir":
       let a = tempDir("sys-a")
-      let rules = rulesFile("sys", "allow " & a & "\n")
+      let rules = rulesFile("sys", "allow " & a & "/\n")
       let target = "/usr/bin/sandwall_should_not_exist_" & $getCurrentProcessId()
       let rc = execCmd(sw(rules, "touch " & target))
       check: rc != 0
@@ -133,7 +149,7 @@ suite "sandwall CLI (sandboxed exec)":
       let marker = getHomeDir() / ".sandwall_test_marker_" & $getCurrentProcessId()
       writeFile(marker, "secret")
       try:
-        let rules = rulesFile("sysread", "allow " & a & "\n")
+        let rules = rulesFile("sysread", "allow " & a & "/\n")
         let rcHome = execCmd(sw(rules, catCmd(marker)))
         check: rcHome != 0
         when defined(linux):
@@ -143,14 +159,14 @@ suite "sandwall CLI (sandboxed exec)":
           let rcEtc = execCmd(sw(rules, catCmd("/etc/hosts")))
           check: rcEtc == 0
           let denyEtc = rulesFile("sysread-denyetc",
-            "allow " & a & "\ndeny /etc\n")
+            "allow " & a & "/\ndeny /etc/\n")
           check: execCmd(sw(denyEtc, catCmd("/etc/hosts"))) != 0
           let denyHosts = rulesFile("sysread-denyhosts",
-            "allow " & a & "\ndeny /etc/hosts\n")
+            "allow " & a & "/\ndeny /etc/hosts\n")
           check: execCmd(sw(denyHosts, catCmd("/etc/hosts"))) != 0
           check: execCmd(sw(denyHosts, catCmd("/etc/hostname"))) == 0
           let denySsh = rulesFile("sysread-denyssh",
-            "allow " & a & "\ndeny /etc/ssh\n")
+            "allow " & a & "/\ndeny /etc/ssh/\n")
           check: execCmd(sw(denySsh, catCmd("/etc/ssh/ssh_config"))) != 0
           check: execCmd(sw(denySsh, catCmd("/etc/hostname"))) == 0
       finally:
@@ -161,7 +177,7 @@ suite "sandwall CLI (sandboxed exec)":
       let rw = tempDir("ro-rw")
       let ro = tempDir("ro-ro")
       writeFile(ro / "secret.txt", "topsecret")
-      let rules = rulesFile("ro", "allow " & rw & "\nreadonly " & ro & "\n")
+      let rules = rulesFile("ro", "allow " & rw & "/\nreadonly " & ro & "/\n")
       # read from the read-only path succeeds
       let rcRead = execCmd(sw(rules, catCmd(ro / "secret.txt")))
       check: rcRead == 0
@@ -177,7 +193,7 @@ suite "sandwall CLI (sandboxed exec)":
 
   test "no command given errors":
     backendGuard:
-      let rules = rulesFile("nocmd", "allow /tmp\n")
+      let rules = rulesFile("nocmd", "allow /tmp/\n")
       let rc = execCmd(sandwallExe().quoteShell & " " & rules.quoteShell)
       check: rc == 2
 
@@ -191,7 +207,7 @@ suite "sandwall CLI (sandboxed exec)":
       let sub = rw / "locked"
       createDir(sub)
       writeFile(sub / "secret.txt", "x")
-      let rules = rulesFile("deny", "allow " & rw & "\ndeny " & sub & "\n")
+      let rules = rulesFile("deny", "allow " & rw & "/\ndeny " & sub & "/\n")
       # The probe reads the denied secret and reports DENIED on failure.
       # sh/cmd both exit nonzero on a failed read; wrap so the CLI rc is 0
       # and we assert on the marker instead.
@@ -227,14 +243,14 @@ suite "sandwall CLI (sandboxed exec)":
         let proj = parent / "proj"
         createDir(proj)
         # The earlier, wider run: its root is the parent itself.
-        let wide = rulesFile("stale-wide", "allow " & parent & "\n")
+        let wide = rulesFile("stale-wide", "allow " & parent & "/\n")
         discard swIn(parent, wide, redirectCmd(parent / "seed.txt"))
         check: expectFile(parent / "seed.txt")
         # ... and its inheritable ACE covers the subdirectory.
         discard swIn(parent, wide, redirectCmd(proj / "inherited.txt"))
         check: expectFile(proj / "inherited.txt")
         # The narrower run: rooted at the subdirectory only.
-        let narrow = rulesFile("stale-narrow", "allow " & proj & "\n")
+        let narrow = rulesFile("stale-narrow", "allow " & proj & "/\n")
         let escape = parent / "escape.txt"
         let rc = swIn(proj, narrow, redirectCmd(escape))
         check: rc != 0
@@ -251,7 +267,7 @@ suite "sandwall CLI (sandboxed exec)":
       # non-loopback egress at the kernel - the airgap posture).
       backendGuard:
         let a = tempDir("net-a")
-        let rules = rulesFile("netw", "allow " & a & "\nallow example.com\n")
+        let rules = rulesFile("netw", "allow " & a & "/\nallow example.com\n")
         let probe = "cmd /c \"echo p=%http_proxy% & curl -s --noproxy * " &
           "--max-time 3 http://example.com/ 2>NUL || echo OFFLINE\""
         let (outp, rc) = execCmdEx(sw(rules, probe))
@@ -265,7 +281,7 @@ suite "sandwall CLI (sandboxed exec)":
       # through the auto-spawned proxy succeeds, bypassing the proxy
       # hits the netns fence. Loopback-only, hermetic.
       let a = tempDir("net-a")
-      let rules = rulesFile("net", "allow " & a & "\nallow 127.0.0.1\n")
+      let rules = rulesFile("net", "allow " & a & "/\nallow 127.0.0.1\n")
       let probe = "echo p=$http_proxy; " &
         "curl -spx $http_proxy --max-time 4 http://127.0.0.1:9/ " &
         "2>/dev/null || echo PROXY-REACHED; " &

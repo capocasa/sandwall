@@ -135,14 +135,26 @@ whitespace, and a target.
 
 ```
 deny /              deny everything under root
-allow /tmp          writable
-allow               writable project dir (bare word = project dir)
-readonly /var           read-only
-deny ./secrets      deny, relative to the project dir
+allow /tmp/         writable, and everything under it
+allow /tmp          writable /tmp itself plus the files directly in it
+allow ./            the project dir and everything under it
+allow               the project dir itself and the files directly in it
+readonly /var/      read-only, recursive
+deny ./secrets      deny ./secrets itself; its subdirectories are untouched
 allow api.example.com   host rule (fenced through the wall proxy)
 allow 10.0.0.1:8080 host with port (bare host = all ports)
 allow *             no network restrictions
 ```
+
+The trailing separator is the depth: `allow /tmp/` is the subtree, `allow
+/tmp` is the directory itself and the files directly inside it. A
+one-level rule never covers a directory in the target or anything behind
+it, which is what makes `ask /` + `deny ~` deny the home dir while the
+directories in it stay merely unmentioned, and `ask /` + `allow ~` reach
+the files in the home dir without opening the directories there. A rule
+with no target at all is the project dir, one level, like `.`. The
+universal root is always the subtree (`/`, `*:\`): "every directory" has
+no one-level spelling.
 
 The target's first character classifies it: `/`, `*:\` (Windows all-drives
 root), `\\` (Windows UNC share), or `C:` absolute path, `~` home path (`~/`
@@ -163,8 +175,9 @@ still applies; direct egress stays blocked).
 ```nim
 let rules = loadPolicy(path, projectDir)  # one file; discovery/cascade is the caller's job
 let rules2 = parsePolicy(text, projectDir)
-case rules.checkPath(somePath)            # akWritable / akReadOnly / akDeny
-let r = rules.resolve()                   # (writable, readonly, denied, hosts)
+case rules.checkPath(somePath)   # akWritable / akReadOnly / akAsk / akDeny
+let r = rules.resolve()   # writable, readonly, denied (+ *Self one-level
+                          # roots), hosts
 restrict(rules, projectDir, policyPath = path)   # fs + net, one call
 ```
 

@@ -114,7 +114,7 @@ suite "path parsing":
     check p[0].path == (when defined(windows): "\\tmp" else: "/tmp")
 
 suite "checkPath":
-  const text = "deny /\nallow /tmp\nallow ./\nreadonly /var\n"
+  const text = "deny /\nallow /tmp/\nallow ./\nreadonly /var/\n"
   let pol = parsePolicy(text, proj)
   test "last covering rule wins":
     check pol.checkPath((proj / "main.nim").normalizedPath) == akWritable
@@ -135,9 +135,135 @@ suite "checkPath":
     when not defined(windows):
       check p4.checkPath("/anything") == akDeny
 
+suite "one-level rules (no trailing separator)":
+  # A rule written without the trailing separator covers its target and
+  # the entries directly inside it; one written with it covers the whole
+  # subtree. These are the worked examples from the manual, in order:
+  # `ask /` + `deny ~` denies the home dir itself while the directories
+  # in it stay merely unmentioned (ask); `ask /` + `deny ~/` denies the
+  # whole tree; `ask /` + `allow ~` lets a tool read the files sitting in
+  # the home dir without granting what is behind its subdirectories.
+  let home = getHomeDir().normalizedPath
+  test "deny ~ closes the home dir, not the directories in it":
+    let pol = parsePolicy("ask /\ndeny ~\n", proj)
+    check pol.checkPath(home) == akDeny
+    check pol.checkPath(home / "vault" / "x") == akAsk
+  test "deny ~/ closes the home dir and everything under it":
+    let pol = parsePolicy("ask /\ndeny ~/\n", proj)
+    check pol.checkPath(home) == akDeny
+    check pol.checkPath(home / "vault") == akDeny
+    check pol.checkPath(home / "vault" / "x") == akDeny
+  test "allow ~ grants the files in the home dir, not its directories":
+    let pol = parsePolicy("ask /\nallow ~\n", proj)
+    check pol.checkPath(home) == akWritable
+    check pol.checkPath(home / "notes.txt") == akWritable
+    check pol.checkPath(home / "later.txt") == akWritable  # yet to exist
+  test "an existing directory in the target stays out of a one-level rule":
+    when defined(posix) and not defined(windows):
+      let base = getTempDir() / ("sandwall-onelevel-" & $getCurrentProcessId())
+      createDir(base)
+      writeFile(base / "file.txt", "x")
+      createDir(base / "sub")
+      writeFile(base / "sub" / "deep.txt", "x")
+      let allowed = parsePolicy("ask /\nallow " & base & "\n", proj)
+      check allowed.checkPath(base) == akWritable
+      check allowed.checkPath(base / "file.txt") == akWritable
+      check allowed.checkPath(base / "sub") == akAsk
+      check allowed.checkPath(base / "sub" / "deep.txt") == akAsk
+      let denied = parsePolicy("ask /\ndeny " & base & "\n", proj)
+      check denied.checkPath(base) == akDeny
+      check denied.checkPath(base / "file.txt") == akDeny
+      check denied.checkPath(base / "sub") == akAsk
+      check denied.checkPath(base / "sub" / "deep.txt") == akAsk
+      let tree = parsePolicy("ask /\nallow " & base & "/\n", proj)
+      check tree.checkPath(base / "sub" / "deep.txt") == akWritable
+      removeDir(base)
+  test "`.` and `./`, and the bare access word":
+    when not defined(windows):
+      let bare = parsePolicy("allow\n", proj)
+      check bare.checkPath((proj / "f").normalizedPath) == akWritable
+      check bare.checkPath((proj / "sub" / "f").normalizedPath) == akDeny
+      let dot = parsePolicy("allow .\n", proj)
+      check dot.checkPath((proj / "f").normalizedPath) == akWritable
+      check dot.checkPath((proj / "sub" / "f").normalizedPath) == akDeny
+      let tree = parsePolicy("allow ./\n", proj)
+      check tree.checkPath((proj / "sub" / "f").normalizedPath) == akWritable
+  test "isImmediateChild":
+    when not defined(windows):
+      check isImmediateChild("/a/b", "/a")
+      check not isImmediateChild("/a/b/c", "/a")
+      check not isImmediateChild("/a", "/a")
+      check isImmediateChild("/etc", "/")
+      check not isImmediateChild("/etc/passwd", "/")
+      check not isImmediateChild("/ab/c", "/a")
+  test "resolve keeps one-level roots out of the subtree lists":
+    let r = parsePolicy("allow ~\nreadonly /opt\nallow ./src/\n", proj).resolve()
+    when not defined(windows):
+      check r.writable == @[(proj / "src").normalizedPath]
+      check r.writableSelf == @[home]
+      check r.readonlySelf == @["/opt"]
+      check r.readonly.len == 0
+  test "the depth is part of a rule's identity":
+    when defined(posix) and not defined(windows):
+      let base = getTempDir() / ("sandwall-identity-" & $getCurrentProcessId())
+      createDir(base)
+      createDir(base / "nested")
+      # `allow <dir>` and `allow <dir>/` say different things, so the
+      # one-level rule is not collapsed into the subtree one.
+      let r = parsePolicy("allow " & base & "\ndeny " & base &
+                          "/nested/\nallow " & base & "/\n", proj).resolve()
+      check r.writableSelf == @[base]
+      check r.writable == @[base]
+      check r.denied.len == 0
+      # and a later one-level deny rides as a one-level deny, so the
+      # backends do not mask a subtree the policy left open
+      let r2 = parsePolicy("allow " & base & "/\ndeny " & base & "/nested\n",
+                           proj).resolve()
+      check r2.writable == @[base]
+      check r2.denied.len == 0
+      check r2.deniedSelf == @[base / "nested"]
+      removeDir(base)
+  test "selfEntries names the paths one level covers":
+    when defined(posix) and not defined(windows):
+      let base = getTempDir() / ("sandwall-onelevel-" & $getCurrentProcessId())
+      createDir(base)
+      writeFile(base / "file.txt", "x")
+      createDir(base / "sub")
+      writeFile(base / "sub" / "deep.txt", "x")
+      let got = selfEntries(base)
+      check base in got
+      check (base / "file.txt") in got
+      check (base / "sub") notin got
+      check (base / "sub" / "deep.txt") notin got
+      # a skip list keeps a later one-level deny narrow
+      check (base / "file.txt") notin
+        selfEntries(base, @[(base / "file.txt")])
+      removeDir(base)
+  test "renderPolicy and appendRule keep the separator":
+    let s = renderPolicy(parsePolicy("allow ~\ndeny ~/\nallow .\nallow ./\n", proj), proj)
+    const sep = when defined(windows): "\\" else: "/"
+    check ("allow     ~\n") in s
+    check ("deny      ~" & sep & "\n") in s
+    check ("allow     .\n") in s
+    check ("allow     ." & sep & "\n") in s
+  test "appendRule keeps the depth the caller wrote":
+    let f = getTempDir() / "sandwall-test-depth"
+    const sep = when defined(windows): "\\" else: "/"
+    writeFile(f, "")
+    check appendRule(f, "~/dl" & sep, akWritable, proj)
+    check appendRule(f, "~/dl", akReadOnly, proj)
+    # same path, different depth: two rules, neither clobbering the other
+    check readFile(f) ==
+      "allow ~" & sep & "dl" & sep & "\nreadonly ~" & sep & "dl\n"
+    # flipping one depth leaves the other alone
+    check appendRule(f, "~/dl" & sep, akDeny, proj)
+    check readFile(f) ==
+      "readonly ~" & sep & "dl\ndeny ~" & sep & "dl" & sep & "\n"
+    removeFile(f)
+
 suite "resolve":
   test "writable/readonly split, denies dropped":
-    let pol = parsePolicy("allow /a\nreadonly /b\ndeny /c\nallow /a\ndeny /b\n", proj)
+    let pol = parsePolicy("allow /a/\nreadonly /b/\ndeny /c/\nallow /a/\ndeny /b/\n", proj)
     let r = pol.resolve()
     when not defined(windows):
       check r.writable == @["/a"]
@@ -159,24 +285,35 @@ suite "resolve":
 
 suite "ask verb":
   test "parse and checkPath":
-    let pol = parsePolicy("deny /\nallow /tmp\nask /tmp/vault\n", proj)
+    let pol = parsePolicy("deny /\nallow /tmp/\nask /tmp/vault\n", proj)
     when not defined(windows):
       check pol.checkPath("/tmp/other") == akWritable
       check pol.checkPath("/tmp/vault/k") == akAsk
-  test "ask under allow is denied like deny":
-    let pol = parsePolicy("allow /a\nask /a/s\n", proj)
-    let r = pol.resolve()
-    when not defined(windows):
-      check r.writable == @["/a"]
-      check r.denied == @["/a/s"]
+  test "ask under allow is denied as a one-level deny":
+    when defined(posix) and not defined(windows):
+      let base = getTempDir() / ("sandwall-ask-self-" & $getCurrentProcessId())
+      createDir(base)
+      createDir(base / "s")
+      let pol = parsePolicy("allow " & base & "/\nask " & base & "/s\n", proj)
+      let r = pol.resolve()
+      check r.writable == @[base]
+      check r.denied.len == 0
+      check r.deniedSelf == @[base / "s"]
+      # a one-level rule for a file is the plain path rule: there is no
+      # second level to leave out
+      let rf = parsePolicy("allow " & base & "/\nask " & base & "/k.txt\n",
+                           proj).resolve()
+      check rf.denied == @[base / "k.txt"]
+      removeDir(base)
   test "later broader allow supersedes the ask mask":
     # checkPath answers by the last COVERING rule; resolve must agree or
     # the kernel backend masks a path the in-process gate allows.
-    let pol = parsePolicy("allow /a\nask /a/s\nallow /a\n", proj)
+    let pol = parsePolicy("allow /a/\nask /a/s\nallow /a/\n", proj)
     let r = pol.resolve()
     when not defined(windows):
       check r.writable == @["/a"]
       check r.denied.len == 0
+      check r.deniedSelf.len == 0
   test "ask host rules are dropped (wall has no user to ask)":
     let pol = parsePolicy("ask vault.internal\n", proj)
     let r = pol.resolve()
@@ -285,7 +422,8 @@ suite "contract and normalize":
     check contractPath((proj / "foo").normalizedPath, proj) == relCur & "foo"
     check contractPath((proj / "a" / "foo").normalizedPath, proj) ==
       relCur & "a" & relSep & "foo"
-    check contractPath(proj.normalizedPath, proj) == relCur
+    check contractPath(proj.normalizedPath, proj) == "."
+    check contractPath(proj.normalizedPath, proj, selfOnly = false) == relCur
     check contractPath((proj / ".git").normalizedPath, proj) == relCur & ".git"
     when not defined(windows):
       check contractPath("/etc/passwd", proj) == "/etc/passwd"
@@ -373,7 +511,8 @@ suite "contract and normalize":
     check formatWindowsPolicyPath("\\", wproj, whome) == "*:\\"
     check formatWindowsPolicyPath("/", wproj, whome) == "*:\\"
     check formatWindowsPolicyPath("*:\\", wproj, whome) == "*:\\"
-    check formatWindowsPolicyPath(wproj, wproj, whome) == ".\\"
+    check formatWindowsPolicyPath(wproj, wproj, whome) == "."
+    check formatWindowsPolicyPath(wproj, wproj, whome, selfOnly = false) == ".\\"
     check formatWindowsPolicyPath("c:\\users\\admin\\work\\proj\\vault\\k.txt", wproj, whome) ==
       ".\\vault\\k.txt"
     check formatWindowsPolicyPath("/c/users/admin/work/proj/vault/k.txt", wproj, whome) ==

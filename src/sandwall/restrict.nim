@@ -32,6 +32,9 @@ elif defined(windows):
 
 proc restrict*(writable: openArray[string]; read: openArray[string] = [];
                denied: openArray[string] = [];
+               writableSelf: openArray[string] = [];
+               readSelf: openArray[string] = [];
+               deniedSelf: openArray[string] = [];
                fenceNet: bool = false; proxyPort: uint16 = 0;
                proxySockPath: string = "";
                bridgePort: ptr uint16 = nil) =
@@ -58,7 +61,11 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
   ## execute). `read` paths get read + execute only; defaults to empty.
   ## `denied` paths are unreachable even when they sit under a writable or
   ## read root (the compiled output of the policy's last-wins narrowing).
-  ## Everything else is denied. On Linux each call layers a new
+  ## `writableSelf` / `readSelf` are one-level roots (a policy rule
+  ## written without a trailing separator): the path itself plus the
+  ## files directly in it, never the subtree, and `deniedSelf` closes
+  ## such a path itself without touching what is under it. Everything
+  ## else is denied. On Linux each call layers a new
   ## restriction; the effective access is the intersection of all
   ## applied restrictions, so later calls only narrow. Drop a path from
   ## `writable` and re-call to revoke it. On macOS Seatbelt is one-shot
@@ -102,7 +109,8 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
         stderr.writeLine("sandwall: " & e.msg &
           "; continuing without sub-path deny enforcement")
     try:
-      landlock.restrictImpl(writable, read, denied)
+      landlock.restrictImpl(writable, read, denied,
+                            writableSelf, readSelf, deniedSelf)
     except OSError as e:
       # Same backend-unavailable posture as the unshare and mask
       # degrades above: report and continue without this layer. The
@@ -115,12 +123,15 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
       let bp = bridgeToUnix(proxyPort, proxySockPath)
       if bridgePort != nil: bridgePort[] = bp
   elif defined(macosx):
-    seatbelt.restrictImpl(writable, read, denied, egress = not fenceNet)
+    seatbelt.restrictImpl(writable, read, denied,
+                          writableSelf, readSelf, deniedSelf,
+                          egress = not fenceNet)
   elif defined(windows):
     # fenceNet stays a no-op here: the Windows wall is keyed on the
     # sandwall user's SID (wfp.nim) and therefore lives on the spawn
     # path (wall.winuser.spawnAsSandwall), not in this in-process call.
-    rtoken.restrictImpl(writable, read, denied)
+    rtoken.restrictImpl(writable, read, denied,
+                        writableSelf, readSelf, deniedSelf)
   else:
     {.error: "sandwall restrict has no backend for this platform".}
 
@@ -152,7 +163,8 @@ proc restrict*(rules: openArray[Rule]; projectDir: string;
   ## Raises on backend or proxy failure.
   let r = resolve(rules)
   if r.hosts.len == 0:
-    restrict(r.writable, r.readonly, r.denied)
+    restrict(r.writable, r.readonly, r.denied,
+             r.writableSelf, r.readonlySelf, r.deniedSelf)
     return
   when defined(posix):
     # The proxy is forked BEFORE any restriction: after restrict it
@@ -177,7 +189,8 @@ proc restrict*(rules: openArray[Rule]; projectDir: string;
     # env must point at that port, not the host one. On macOS the
     # sandbox reaches host loopback directly, so the proxy's own port.
     var bp: uint16
-    restrict(writable, r.readonly, r.denied, fenceNet = true,
+    restrict(writable, r.readonly, r.denied,
+             r.writableSelf, r.readonlySelf, r.deniedSelf, fenceNet = true,
              proxyPort = 0, proxySockPath = proxy.sockPath,
              bridgePort = addr bp)
     let fencePort = when defined(linux): bp else: proxy.port

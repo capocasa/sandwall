@@ -14,6 +14,7 @@ when defined(linux):
   import std/[oserrors, sets, os, strutils]
   import std/posix except Time
   import ./paths
+  import ./rules
   import ./baseline
 
   # Nim's posix consts only define O_PATH for linux-amd64; everywhere else
@@ -263,13 +264,28 @@ proc backendSupported*(): bool = landlockAvailable
 proc backendName*(): string = "landlock"
 
 when defined(linux):
-  proc restrictImpl*(writable, read, denied: openArray[string]) =
+  proc restrictImpl*(writable, read, denied: openArray[string];
+                     writableSelf, readSelf, deniedSelf:
+                       openArray[string]) =
     ## Confine the calling thread via a single Landlock domain. Writable
     ## paths get full access, read paths get read + execute, everything else
     ## is denied. `denied` paths re-close auto-granted baseline roots (an
     ## explicit `deny /etc` in the policy must beat the baseline's read
     ## grant); paths outside the baseline need nothing since unmentioned
     ## is already denied.
+    ##
+    ## `writableSelf` / `readSelf` are the policy's one-level roots
+    ## (written without a trailing separator): the path itself plus the
+    ## files directly in it. Landlock has no one-level rule - a path
+    ## beneath a directory fd always covers the whole subtree - so the
+    ## directory itself gets READ_DIR only (listing it, and as a
+    ## documented consequence of Landlock semantics the names in its
+    ## subdirectories too) and each direct non-directory entry gets its
+    ## own rule. Creating or deleting entries in that directory is not
+    ## expressible one level deep and stays denied, as does anything
+    ## under a subdirectory. `deniedSelf` only narrows that enumeration
+    ## here: a subtree deny is mask.nim's job, and Landlock cannot
+    ## subtract a single directory's listing from an allow root.
     var rs = createRuleset()
     try:
       let w = writeRights(rs.mask)
@@ -356,6 +372,44 @@ when defined(linux):
         if n.len == 0 or readSeen.containsOrIncl(n): continue
         try: rs.addRule(n, r)
         except OSError: discard
+      # One-level roots: the object itself, then each direct file entry.
+      # The skip list keeps a later one-level deny from being re-granted
+      # by this enumeration (a subtree deny under the root is mask.nim's).
+      var skip: seq[string] = @[]
+      for d in denied:
+        let dn = paths.normalize(d)
+        if dn.len > 0: skip.add dn
+      for d in deniedSelf:
+        let dn = paths.normalize(d)
+        if dn.len > 0: skip.add dn
+      let selfRights = [w, r]
+      for i, roots in [writableSelf, readSelf]:
+        let rights = selfRights[i]
+        for p in roots:
+          let n = paths.normalize(p)
+          if n.len == 0: continue
+          if not dirExists(n):
+            # A file (or a path not created yet): one rule is exact.
+            if (i == 0 and writeSeen.containsOrIncl(n)) or
+                (i == 1 and readSeen.containsOrIncl(n)): continue
+            try: rs.addRule(n, rights)
+            except OSError: discard
+            continue
+          if not readSeen.containsOrIncl(n):
+            # The directory itself: READ_DIR alone (a full rule here
+            # would cover the whole subtree, which the rule did not ask
+            # for).
+            try:
+              rs.addRule(n, AccessFds(uint64(LANDLOCK_ACCESS_FS_READ_DIR) and
+                                      rs.mask))
+            except OSError: discard
+          let seen = if i == 0: addr writeSeen else: addr readSeen
+          for c in selfEntries(n, skip):
+            if c == n: continue
+            let cn = paths.normalize(c)
+            if cn.len == 0 or seen[].containsOrIncl(cn): continue
+            try: rs.addRule(cn, rights)
+            except OSError: discard
       rs.apply()
     except CatchableError:
       rs.close()
