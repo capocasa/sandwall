@@ -5,6 +5,31 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Changed
+
+- The policy file's depth is now spelled by a trailing separator. `allow
+  /home/` covers the home directory and everything under it; `allow
+  /home` covers the home directory itself plus the files directly in it,
+  never the directories there. `./`, `/` and the bare access word follow
+  the same rule (`./` is the project tree, `.` and a bare verb the
+  project directory one level; the universal root has no one-level form).
+  This is a breaking change to the file format: a directory rule written
+  without the separator now means one level, so a tree rule needs the
+  separator. `ask /` + `deny ~` denies the home directory while the
+  directories in it stay merely unmentioned; `ask /` + `allow ~` reaches
+  the files in the home directory without opening its subdirectories.
+
+- One-level rules (`Rule.selfOnly`, `Resolved.writableSelf` /
+  `readonlySelf` / `deniedSelf`, and the `*Self` parameters of
+  `restrict`) are enforced exactly in-process by `checkPath`. The OS
+  backends grant them entry by entry (`selfEntries`: the path itself
+  plus each direct non-directory entry) because no kernel primitive
+  expresses "this directory, one level": Landlock gets READ_DIR on the
+  directory and a rule per file in it, Seatbelt a `literal` filter per
+  entry, the Windows backend a non-inheriting ACE per entry. Creating or
+  deleting entries in a one-level directory stays denied in the kernel
+  and is written down in the docs.
+
 ### Fixed
 
 - Windows: the sandbox child is spawned without
