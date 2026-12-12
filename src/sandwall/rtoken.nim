@@ -218,22 +218,58 @@ when defined(windows):
     # closest-first is irrelevant for grants; keep outermost-first
     result = reversed(result)
 
-  proc stampAncestors(root: string; sid: winlean.PSID; granted: seq[string]) =
+  type PlannedGrant = object
+    key, path: string
+    rights, inherit: DWORD
+
+  proc plan(planned: var seq[PlannedGrant]; path: string;
+            rights, inherit: DWORD) =
+    ## Record the grant `path` is owed by this run. First role wins: a
+    ## path that is both a subtree root and a one-level root keeps the
+    ## subtree grant, and a cwd that is already a root keeps the root's
+    ## wider one.
+    let key = path.toLowerAscii
+    if key.len == 0: return
+    for g in planned:
+      if g.key == key: return
+    planned.add PlannedGrant(key: key, path: path, rights: rights,
+                             inherit: inherit)
+
+  proc isPlanned(planned: seq[PlannedGrant]; key: string): bool =
+    for g in planned:
+      if g.key == key: return true
+
+  proc stampAncestors(root: string; sid: winlean.PSID;
+                      planned: seq[PlannedGrant]; stamped: var seq[string]) =
     ## Traverse grants for the profile ancestors of `root`, so the child
-    ## can reach it; an ancestor this run grants outright keeps its full
-    ## grant and is skipped.
+    ## can reach it. An ancestor this run plans a grant for is left to
+    ## that grant (see the plan in restrictImpl), and one an earlier root
+    ## already walked in this same run is not read again (the default
+    ## policy's project root and Temp root share the whole `C:\Users\me`
+    ## chain).
     ##
-    ## Every other ancestor is forced back to traverse-only. An ALLOW
-    ## stamp outlives the run (that is what keeps the second command
-    ## fast), so a run whose own root was a profile directory - 3code
-    ## started in `C:\Users\me` under the default policy's `allow .\` -
-    ## leaves that whole directory granted, inherited, for good. Left
-    ## alone, every later run in any project could read and write every
-    ## file under it, policy or no policy: the fence would be a no-op
-    ## over the entire profile. Narrowing also drops the inherited
-    ## copies the broad ACE left on the subtree.
+    ## Every other ancestor is forced back to traverse-only. That
+    ## narrowing is what keeps the fence honest: an ALLOW stamp outlives
+    ## the run (that is what keeps the second command fast), so a run
+    ## whose own root was a profile directory - 3code started in
+    ## `C:\Users\me` under the default policy's `allow .\` - leaves that
+    ## whole directory granted, inherited, for good. Left alone, every
+    ## later run in any project could read and write every file under it,
+    ## policy or no policy: the fence would be a no-op over the entire
+    ## profile. Narrowing also drops the inherited copies the broad ACE
+    ## left on the subtree.
+    ##
+    ## What it must never narrow is an ancestor this same run then grants:
+    ## a directory written twice per run with two different rights
+    ## (traverse as an ancestor, read+execute as the cwd, full as a
+    ## one-level root) makes NTFS reconcile its whole subtree on every
+    ## write - 70-95 s per command on a real profile, measured on Windows
+    ## 11 - and the second stamp undoes the first, so the same cost lands
+    ## again on the next command. See the plan for the fix.
     for anc in ancestorsNeedGrant(root):
-      if anc.toLowerAscii in granted: continue
+      let key = anc.toLowerAscii
+      if key in stamped or planned.isPlanned(key): continue
+      stamped.add key
       discard acl.ensureSidAceExact(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0))
 
   proc restrictImpl*(writable, read: openArray[string];
@@ -247,78 +283,51 @@ when defined(windows):
     ## is closed to the sandbox user without one. DENY ACEs for
     ## deny-narrowing are stamped for rollback after the run.
     ##
-    ##
     ## `writableSelf` / `readSelf` are the policy's one-level roots
     ## (written without a trailing separator). An ACE without
     ## inheritance grants the object itself and nothing under it - the
     ## DACL equivalent of a Seatbelt `literal` - so the root and each
-    ## direct file entry in it are stamped that way, and the
-    ## directories in it are left alone. `deniedSelf` is a
-    ## non-inheriting DENY ACE on the path itself.
+    ## direct file entry in it are stamped that way, and the directories
+    ## in it are left alone. `deniedSelf` is a non-inheriting DENY ACE on
+    ## the path itself.
     ##
     ## Existing ACEs are brought back in line with this run's policy,
     ## not just ORed onto the old ones: ALLOW stamps persist across runs
-    ## (re-stamping every root on every command would cost a subtree
-    ## walk each time), so a path granted writable by an earlier, wider
-    ## policy must be narrowed when the current one grants it less - see
-    ## stampAncestors for the case that matters.
+    ## (re-stamping every root on every command would cost a subtree walk
+    ## each time), so a path granted writable by an earlier, wider policy
+    ## must be narrowed when the current one grants it less. Every
+    ## decision is therefore collected into `planned` first, by the
+    ## path's role, and each directory is written once: two stamps that
+    ## disagree about one directory cost a subtree reconcile each, on
+    ## every single run.
     let norm = paths.normalize
-    var seen: seq[string] = @[]
     let sid = sandboxUserSid()
-    # Roots this run grants outright (existing ones only: a missing path
-    # is never stamped), keyed for stampAncestors' narrowing skip.
-    var granted: seq[string] = @[]
+    var planned: seq[PlannedGrant] = @[]
+
+    # A writable rule for a path that does not exist (a build dir not yet
+    # created, a typo, a stale profile the policy still names) cannot be
+    # stamped: readDacl raises on a missing object and would kill the
+    # whole run. Skip it instead. Creation inside the sandbox goes
+    # through an allowed ancestor's inheritable ACE, so a writable
+    # project root still yields writable new subdirs; with no allowed
+    # ancestor the create fails exactly as the deny intends. The same
+    # goes for a readonly rule on a path that was never created (a guard
+    # on a repo .sandbox): a no-op, not a killed run.
     for p in writable:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
       if not dirExists(n) and not fileExists(n): continue
-      granted.add n.toLowerAscii
-    for p in read:
-      let n = norm(p)
-      if n.len == 0 or n == "\\": continue
-      if not dirExists(n) and not fileExists(n): continue
-      granted.add n.toLowerAscii
-    for p in writable:
-      let n = norm(p)
-      if n.len == 0 or n == "\\": continue
-      let key = n.toLowerAscii
-      if key in seen: continue
-      # A writable rule for a path that does not exist (a build dir not
-      # yet created, a typo, a stale profile the policy still names)
-      # cannot be stamped: readDacl raises on a missing object and would
-      # kill the whole run. Skip it instead. Creation inside the sandbox
-      # goes through an allowed ancestor's inheritable ACE, so a
-      # writable project root still yields writable new subdirs; with no
-      # allowed ancestor the create fails exactly as the deny intends.
-      if not dirExists(n) and not fileExists(n): continue
-      seen.add(key)
-      stampAncestors(n, sid, granted)
-      # A redundant inherited FILE_ALL_ACCESS stamp walks the subtree
-      # and can take minutes under Defender; ensureSidAceExact writes
-      # only when the ACE is missing or narrower than this run asks.
-      discard acl.ensureSidAceExact(n, sid, acl.FILE_ALL_ACCESS,
+      planned.plan(n, acl.FILE_ALL_ACCESS,
         DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
     for p in read:
       let n = norm(p)
-      # A readonly rule for a path that does not exist (a policy guard
-      # on a repo .sandbox that was never created) must be a no-op:
-      # readDacl on a missing file raises error 2 and kills the run.
       if n.len == 0 or n == "\\": continue
-      let key = n.toLowerAscii
-      if key in seen: continue
       if not dirExists(n) and not fileExists(n): continue
-      seen.add(key)
-      stampAncestors(n, sid, granted)
-      # Same one-read skip, and the same narrowing to exactly
-      # read+execute: an earlier run that had this path as its project
-      # root granted it writable, and a read-only rule must take that
-      # back.
-      discard acl.ensureSidAceExact(n, sid,
-        DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
+      planned.plan(n, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
         DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
     # One-level roots: the object itself plus the files directly in it,
-    # each stamped without inheritance (this object only). The skip list
-    # keeps a later one-level deny from being re-granted here.
+    # each without inheritance (this object only). The skip list keeps a
+    # later one-level deny from being re-granted here.
     var selfSkip: seq[string] = @[]
     for d in denied:
       let dn = norm(d)
@@ -333,8 +342,7 @@ when defined(windows):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
         if not dirExists(cn) and not fileExists(cn): continue
-        stampAncestors(cn, sid, granted)
-        discard acl.ensureSidAceExact(cn, sid, acl.FILE_ALL_ACCESS, DWORD(0))
+        planned.plan(cn, acl.FILE_ALL_ACCESS, DWORD(0))
     for p in readSelf:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
@@ -342,9 +350,33 @@ when defined(windows):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
         if not dirExists(cn) and not fileExists(cn): continue
-        stampAncestors(cn, sid, granted)
-        discard acl.ensureSidAceExact(cn, sid,
-          DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE), DWORD(0))
+        planned.plan(cn, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
+          DWORD(0))
+    # The spawn hands this process's cwd to the child as its working
+    # directory, and that has to work even when no rule names it (a
+    # policy without `allow .\`, a launcher started outside its own
+    # project). CreateProcessWithLogonW refuses a working directory the
+    # new user cannot read with ERROR_DIRECTORY (267) - traverse alone is
+    # not enough - so read+execute is planned there, this directory only,
+    # no inheritance: it makes the cwd reachable and listable, never
+    # writable and never a grant for what is under it. A cwd that IS a
+    # root of this run already has a wider grant planned, and that wins.
+    let cwd = norm(getCurrentDir())
+    if cwd.len > 0 and cwd != "\\" and dirExists(cwd):
+      planned.plan(cwd, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
+        DWORD(0))
+
+    # Ancestors first, so a directory this run grants is never first
+    # narrowed as someone's ancestor, then the planned grants.
+    var stamped: seq[string] = @[]
+    for g in planned:
+      stampAncestors(g.path, sid, planned, stamped)
+    for g in planned:
+      # A redundant inherited FILE_ALL_ACCESS stamp walks the subtree and
+      # can take minutes under Defender; ensureSidAceExact writes only
+      # when the ACE is missing or narrower than this run asks.
+      discard acl.ensureSidAceExact(g.path, sid, g.rights, g.inherit)
+
     for d in deniedSelf:
       let dn = norm(d)
       if dn.len == 0 or dn == "\\": continue
@@ -352,21 +384,6 @@ when defined(windows):
       acl.stampAce(dn, sid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
       denyStamped.add dn
 
-    # The spawn hands this process's cwd to the child as its working
-    # directory, and that has to work even when no rule names it (a
-    # policy without `allow .\`, a launcher started outside its own
-    # project). CreateProcessWithLogonW refuses a working directory the
-    # new user cannot read with ERROR_DIRECTORY (267) - traverse alone
-    # is not enough - so stamp read+execute there, this directory only,
-    # no inheritance: it makes the cwd reachable and listable, never
-    # writable and never a grant for what is under it. A cwd that IS a
-    # root of this run keeps its own grant.
-    let cwd = norm(getCurrentDir())
-    if cwd.len > 0 and cwd != "\\" and dirExists(cwd) and
-        cwd.toLowerAscii notin granted:
-      discard acl.ensureSidAceExact(cwd, sid,
-        DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE), DWORD(0))
-      stampAncestors(cwd, sid, granted)
     for d in denied:
       let n = norm(d)
       if n.len == 0 or n == "\\": continue

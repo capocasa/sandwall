@@ -94,6 +94,28 @@ proc swIn(dir, rules, cmd: string): int =
   ## granted project root.
   execCmdEx(sw(rules, cmd), workingDir = dir)[1]
 
+proc aclEvents(outp: string): seq[(string, string)] =
+  ## The DACL reads and writes one run performed, as the ACL layer
+  ## reports them under SWDBG (`SWDBG aclread|aclwrite <path>`).
+  for line in outp.splitLines:
+    for op in ["aclread", "aclwrite"]:
+      let pre = "SWDBG " & op & " "
+      if line.startsWith(pre):
+        result.add (op, line[pre.len .. ^1])
+
+proc aclWrites(outp: string): seq[string] =
+  ## Paths whose DACL one run rewrote. A write is what costs: NTFS
+  ## reconciles the subtree of an inheritable change even when the ACE
+  ## bytes are identical, which is tens of seconds on a real profile.
+  for (op, path) in aclEvents(outp):
+    if op == "aclwrite": result.add path
+
+proc swInDbg(dir, rules, cmd: string): (string, int) =
+  ## A sandboxed run that reports what it did to the DACLs it touched.
+  putEnv("SWDBG", "1")
+  defer: delEnv("SWDBG")
+  execCmdEx(sw(rules, cmd), workingDir = dir)
+
 # --------------------------------------------------------------------------
 # CLI tests (shell out to the binary)
 
@@ -259,6 +281,110 @@ suite "sandwall CLI (sandboxed exec)":
         # break the run it was protecting.
         discard swIn(proj, narrow, redirectCmd(proj / "inside.txt"))
         check: expectFile(proj / "inside.txt")
+
+    test "a cwd that is a root ancestor costs one DACL pass, not a rewrite":
+      # The cwd is handed to the child, and CreateProcessWithLogonW wants
+      # to read it, while a root ancestor only needs traverse. Stamping
+      # traverse-first and read+execute-after rewrote the same directory
+      # twice on every command (and once more per root sharing the chain):
+      # the ACE oscillated (X) -> (RX) -> (X), and each write makes NTFS
+      # reconcile the subtree - the 70-95 s per command measured on a
+      # real profile. Rights are now chosen by the directory's role on
+      # the first pass, so an unchanged policy is silent.
+      backendGuard:
+        let base = tempDir("cwd-anc")
+        let proj = base / "proj"
+        createDir(proj)
+        let rules = rulesFile("cwd-anc", "allow " & proj & "/\n")
+        # First run stamps the chain (base among the ancestors).
+        check: swIn(base, rules, "cmd /c exit") == 0
+        let (outp, rc) = swInDbg(base, rules, "cmd /c exit")
+        check: rc == 0
+        check: aclWrites(outp).len == 0
+        # ... and the child still runs, from that exact cwd.
+        check: swIn(base, rules, "cmd /c cd") == 0
+
+    test "a cwd that is a policy root keeps its own grant":
+      backendGuard:
+        let a = tempDir("cwd-root")
+        let rules = rulesFile("cwd-root", "allow " & a & "/\n")
+        check: swIn(a, rules, "cmd /c exit") == 0
+        let (outp, rc) = swInDbg(a, rules, "cmd /c exit")
+        check: rc == 0
+        # The root's inherited full grant is already in place; being the
+        # cwd must not add a narrower read+execute stamp on top of it.
+        check: aclWrites(outp).len == 0
+        check: swIn(a, rules, redirectCmd(a / "w.txt")) == 0
+        check: expectFile(a / "w.txt")
+
+    test "a cwd granted by an earlier run is narrowed once it is only an ancestor":
+      # The other direction: the cwd used to BE the root, so it carries a
+      # full inherited grant; a policy rooted below it must shrink that to
+      # read+execute (the child can list it, not write it) and then leave
+      # it alone on the next run.
+      backendGuard:
+        let base = tempDir("cwd-narrow")
+        let proj = base / "proj"
+        createDir(proj)
+        let wide = rulesFile("cwd-narrow-wide", "allow " & base & "/\n")
+        check: swIn(base, wide, redirectCmd(base / "seed.txt")) == 0
+        check: expectFile(base / "seed.txt")
+        let narrow = rulesFile("cwd-narrow-narrow", "allow " & proj & "/\n")
+        check: swIn(base, narrow, redirectCmd(proj / "in.txt")) == 0
+        check: expectFile(proj / "in.txt")
+        check: swIn(base, narrow, redirectCmd(base / "escape.txt")) != 0
+        check: not expectFile(base / "escape.txt")
+        let (outp, rc) = swInDbg(base, narrow, "cmd /c exit")
+        check: rc == 0
+        check: aclWrites(outp).len == 0
+
+    test "a one-level root keeps its grant instead of being narrowed per run":
+      # `allow X` (no trailing separator) stamps X and the files directly
+      # in it without inheritance. Those files' ancestors include X, so an
+      # ancestor pass narrowed X back to traverse after X had been granted
+      # full: three DACL writes on X per command, each reconciling its
+      # subtree. 3code's default policy names Temp exactly this way, so
+      # every command paid it.
+      backendGuard:
+        let base = tempDir("onelevel")
+        let one = base / "one"
+        let sub = base / "proj"
+        createDir(one)
+        createDir(sub)
+        writeFile(one / "x.txt", "hi")
+        let rules = rulesFile("onelevel",
+          "allow " & sub & "/\nallow " & one & "\n")
+        check: swIn(sub, rules, "cmd /c exit") == 0
+        let (outp, rc) = swInDbg(sub, rules, "cmd /c exit")
+        check: rc == 0
+        check: aclWrites(outp).len == 0
+        # Still the same one-level policy: the file is reachable, a new
+        # file beside it can be written, and a subdirectory cannot.
+        check: swIn(sub, rules, redirectCmd(one / "y.txt")) == 0
+        check: expectFile(one / "y.txt")
+        createDir(one / "deep")
+        check: swIn(sub, rules, redirectCmd(one / "deep" / "z.txt")) != 0
+        check: not expectFile(one / "deep" / "z.txt")
+
+    test "a shared ancestor chain is walked once per run":
+      # The default policy names a project root and a Temp root: both
+      # chains meet at C:\Users\<user>, and the cwd sits on that chain.
+      # Each directory gets one DACL pass, not one per root plus the cwd.
+      backendGuard:
+        let base = tempDir("anc-once")
+        let one = base / "one"
+        let two = base / "two"
+        createDir(one)
+        createDir(two)
+        let rules = rulesFile("anc-once",
+          "allow " & one & "/\nallow " & two & "/\n")
+        discard swIn(base, rules, "cmd /c exit")
+        let (outp, rc) = swInDbg(base, rules, "cmd /c exit")
+        check: rc == 0
+        var basePasses = 0
+        for (_, path) in aclEvents(outp):
+          if cmpIgnoreCase(path, base) == 0: inc basePasses
+        check: basePasses == 1
 
     test "host rules are accepted and fence egress (airgap)":
       # Loopback-hermetic: a rules file with a host rule must run the

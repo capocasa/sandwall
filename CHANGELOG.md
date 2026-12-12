@@ -38,6 +38,19 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
   CreateProcessWithLogonW rejected the flag with `ERROR_ACCESS_DENIED`
   (error 5) before any child existed, so every sandboxed command failed.
 
+- Windows: `restrict` no longer rewrites the same directory's DACL
+  several times per command. Ancestor stamps narrowed a directory to
+  traverse-only and a later stamp widened it again (read+execute for the
+  spawn's working directory, full access for a one-level root such as
+  3code's default `allow ~\AppData\Local\Temp`), so the ACE oscillated
+  on every run. Each write makes NTFS reconcile the directory's whole
+  subtree: 17 s per command with 3code's default policy, 70-95 s when the
+  working directory is the profile root (measured on Windows 11 26100,
+  ~87k files). Rights are now assigned by the path's role in the policy
+  before anything is written, and each directory is stamped once, so an
+  unchanged policy is silent: 0 writes and 0.45 s per command in steady
+  state.
+
 - Windows: `wallProxyRegPreamble` now prefixes every `reg.exe` call with
   `MSYS_NO_PATHCONV=1` (preventing MSYS2/Git-Bash from rewriting `/v`,
   `/t`, `/d`, `/f` into Windows paths) and writes the binary
@@ -52,6 +65,11 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
   fetches CRL/OCSP in its own WinHTTP session and reads only Windows
   proxy configuration; behind the loopback-only WFP fence the fetch
   died CRYPT_E_REVOCATION_OFFLINE and every https tool failed.
+
+- Windows: `SWDBG=1` logs every DACL read, write, and merge
+  (`SWDBG aclread|aclwrite|aclstamp <path>`, the stamp line carrying the
+  requested rights and inheritance), which is how the audit above was
+  measured without timing anything.
 
 ### Changed
 

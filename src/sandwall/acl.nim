@@ -16,7 +16,7 @@
 
 when defined(windows):
   import std/winlean except PSID
-  import std/[widestrs, syncio]
+  import std/[widestrs, os, strutils, syncio]
   import ./wall/winffi
   export winffi.PSID
 
@@ -138,6 +138,15 @@ when defined(windows):
     raise newException(OSError,
       "sandwall windows-acl: " & what & " failed (error " & $getLastError() & ")")
 
+  proc aclDbg*(op, path: string) =
+    ## One `SWDBG aclread|aclwrite <path>` line per DACL read and write
+    ## when SWDBG is set. A write is the expensive operation here (NTFS
+    ## reconciles the whole subtree of an inheritable change, seconds to
+    ## minutes on a profile directory), so the write lines are the honest
+    ## measure of what this layer costs a run - timings are not.
+    if getEnv("SWDBG").len > 0:
+      stderr.writeLine("SWDBG acl" & op & " " & path)
+
   proc buildExplicitAccess*(sid: PSID; mode: ACCESS_MODE; rights: DWORD;
       inheritance: DWORD): EXPLICIT_ACCESS_W =
     ## Construct an EXPLICIT_ACCESS_W for `sid` (TRUSTEE_IS_SID) with the given
@@ -166,10 +175,12 @@ when defined(windows):
       raise newException(OSError,
         "sandwall windows-acl: GetNamedSecurityInfo failed on " & path &
         " (error " & $rc & ")")
+    aclDbg("read", path)
     sd
 
   proc writeDacl(path: string; acl: PACL) =
     ## Write `acl` as the new DACL for `path`. Raises OSError on failure.
+    aclDbg("write", path)
     let wpathObj = newWideCString(path)
     let wpath: WideCString = wpathObj
     let rc = setNamedSecurityInfoW(cast[pointer](wpath), seFileObject,
@@ -194,6 +205,9 @@ when defined(windows):
       raise newException(OSError,
         "sandwall windows-acl: SetEntriesInAcl failed on " & path &
         " (error " & $rc & ")")
+    if getEnv("SWDBG").len > 0:
+      stderr.writeLine("SWDBG aclstamp mode=" & $mode & " rights=0x" &
+        rights.toHex & " inherit=0x" & inheritance.toHex & " " & path)
     # SetEntriesInAcl allocates with LocalAlloc; LocalFree releases it.
     defer: localFree(newAcl)
     writeDacl(path, newAcl)
