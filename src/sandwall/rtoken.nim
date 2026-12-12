@@ -1,48 +1,34 @@
-## Windows dedicated-user backend for sandwall.
+## Windows dedicated-user + 32-slot restricted-token backend for sandwall.
 ##
-## This replaces both the AppContainer backend and the same-user
-## write-restricted-token backend. Neither could hold: the
-## AppContainer confines the process to a private object namespace,
-## which kills the msys2/cygwin DLL at init, and a same-user
-## write-restricted token needs the token user SID in the restricted
-## list for msys2's owner-ACL'd signal pipe - which makes every
-## user-writable path writable and the sandbox a no-op (verified on
-## Windows 11; the same wall Codex hit, openai/codex#17459).
+## Concurrent sandboxed processes share a single local Windows account
+## (`sandwall`, one password, one WFP egress filter set) while isolating
+## their filesystem grants across 32 local groups (`sandwall-0` .. `sandwall-31`):
 ##
-## Enforcement model (the Codex "elevated sandbox" shape):
-##   1. A one-time elevated setup (`3code sandbox setup`) creates
-##      a dedicated local user `sandwall` with a random password
-##      stored DPAPI-protected (machine scope) at the machine-wide
-##      %ProgramData%\sandwall\credentials.dat (wall/winuser.nim).
-##   2. `restrictImpl` stamps an ALLOW ACE for the sandbox USER SID on
-##      each writable root (full access) and traverse-only ACEs on the
-##      ancestors of every root (private profile dirs deny traverse by
-##      default). DENY ACEs for deny-narrowing are stamped on the
-##      denied path and rolled back after the run.
-##   3. `spawnSandboxed` runs the child as that user via
-##      CreateProcessWithLogonW with lpDesktop NULL: with the winsta0
-##      + default-desktop ACL grants from setup in place, NULL lets
-##      the child init in the caller's desktop; an explicit
-##      "winsta0\default" string instead kills console-subsystem
-##      children at loader init with 0xC0000142 (verified on Win11
-##      26100). The user boundary IS the confinement:
-##      the sandbox user can write nowhere except the stamped roots.
-##      msys2 survives because the child is a normal user process with
-##      a normal namespace and its own logon session.
-##   4. An unnamed Job Object with KILL_ON_JOB_CLOSE contains the whole
-##      process tree; the child is assigned right after spawn.
-##   5. Network: the WFP fence (wfp.nim) blocks non-loopback egress for
-##      the sandbox user; the wall proxy enforces the hostname
-##      allowlist on loopback. With host rules the proxy env vars are
-##      set on the child; without them the fence is left alone.
-##
-## The ALLOW grants for the user SID are NOT inert (unlike the
-## synthetic-SID model): any process running as the sandbox user could
-## write the stamped roots. That is exactly the boundary we want - only
-## sandboxed children run as that user - so the grants persist across
-## runs and idempotent re-stamping is enough. DENY narrowing must roll
-## back: a lingering DENY for the sandbox user would break the next
-## run's writable root.
+##   1. One-time elevated setup (`3code setup` / `sandwall setup`) creates
+##      the `sandwall` user, stores its DPAPI-protected password under
+##      `%ProgramData%\sandwall\credentials.dat`, creates the 32 local slot
+##      groups with `sandwall` as sole member, strips any legacy `sandwall`
+##      user ACEs from user projects/config, and installs the WFP egress fence.
+##   2. Each process acquires an exclusive OS-locked slot (`slots.nim`,
+##      `dwShareMode = 0`, kernel-released on crash/exit) with sticky project
+##      affinity and a per-slot grant ledger.
+##   3. `restrictImpl` stamps traverse-only (`FILE_TRAVERSE`, non-inheriting,
+##      <5 ms via `SetFileSecurityW`) for `sandwall` on profile ancestors and
+##      stamps all project/policy grants onto the active slot's group SID
+##      (`sandwall-k`), reconciling against the slot's ledger to revoke stale
+##      grants. Read-only paths strictly under a writable root get temporary
+##      `FILE_DENY_WRITE` ACEs rolled back in `endRun()`.
+##   4. `spawnSandboxed` launches the zero-DLL `sandwall-relay.exe` as
+##      `sandwall` via `CreateProcessWithLogonW`. The relay opens the stdio
+##      pipe, constructs a `WRITE_RESTRICTED` token via `CreateRestrictedToken`
+##      with `SidsToDisable = [all other 31 slot groups]` and
+##      `RestrictedSids = [sandwall, sandwall-k, Everyone, S-1-5-12, logonSid]`
+##      (blocking `C:\`, `C:\Users\Public`, `C:\ProgramData`, and all sibling
+##      projects while keeping MSYS2's signal pipe and `/dev/null` working),
+##      sets `TokenDefaultDacl`, and spawns the real child via
+##      `CreateProcessAsUserW`.
+##   5. An unnamed Job Object with `KILL_ON_JOB_CLOSE` contains the process
+##      tree; the WFP fence confines non-loopback egress for `sandwall`.
 
 import std/[os, times]
 
@@ -51,6 +37,7 @@ when defined(windows):
   import ./acl
   import ./paths
   import ./rules
+  import ./slots
   import ./wall/winuser
   import ./wall/quotecmd
   import ./wall/stdio
@@ -145,6 +132,54 @@ when defined(windows):
   var userSidCache: winlean.PSID = nil
     ## The sandbox user's SID, resolved once per process.
 
+  var activeLease: slots.SlotLease = slots.SlotLease(slot: -1)
+    ## This process's exclusive concurrent slot (`sandwall-0`..`sandwall-31`),
+    ## acquired once and held until process exit (kernel releases the lock).
+
+  var relayExePath: string = ""
+    ## Path to the zero-DLL `sandwall-relay.exe` launcher (set by caller via
+    ## `setRelayExe`, or auto-located next to the current binary).
+
+  var relayGrantedPath: string = ""
+    ## Last relay binary path we verified `sandwall` can read+execute.
+
+  proc setRelayExe*(path: string) =
+    ## Configure the path to `sandwall-relay.exe` for Windows restricted-token
+    ## spawns. Call before `restrict`/`spawnSandboxed`.
+    relayExePath = path
+
+  proc activeSlotTempDir*(): string =
+    ## Per-slot isolated temp dir for the active Windows sandbox slot, or ""
+    ## if no slot has been acquired yet.
+    if activeLease.slot >= 0:
+      slots.slotTempDir(activeLease.slot)
+    else:
+      ""
+
+  proc ensureSlotLease(ownerDir: string) =
+    if activeLease.slot < 0:
+      activeLease = slots.acquireSlot(ownerDir)
+
+  proc resolveRelayExe(): string =
+    var found = ""
+    if relayExePath.len > 0 and fileExists(relayExePath):
+      found = relayExePath
+    else:
+      let sibling = parentDir(getAppFilename()) / "sandwall-relay.exe"
+      if fileExists(sibling):
+        found = sibling
+    if found.len == 0:
+      raise newException(OSError,
+        "sandwall windows-user: sandwall-relay.exe not found; " &
+        "cannot launch restricted sandbox child")
+    if cmpIgnoreCase(relayGrantedPath, found) != 0:
+      try:
+        discard winuser.grantExecute(found)
+      except CatchableError:
+        discard
+      relayGrantedPath = found
+    found
+
   var denyStamped: seq[string] = @[]
     ## Deny paths stamped this run; rolled back after the child exits.
 
@@ -166,11 +201,22 @@ when defined(windows):
     ## another thread (caller timeout / user cancel). Terminating a
     ## stale handle kills an already-dead, empty job: harmless.
 
+  var interruptPending: bool = false
+    ## An interrupt that landed before this run's job existed (the
+    ## caller cancels during restrict's ACL stamping, which precedes
+    ## spawnSandboxed by ~1s). `interruptActiveRun` latches it;
+    ## spawnSandboxed fires it right after the child is assigned to
+    ## the job, so the cancel is not lost in the setup window.
+    ## Consumed (cleared) at that fire, so it cannot leak into the
+    ## next run.
+
   proc interruptActiveRun*() {.gcsafe.} =
     ## Kill the current sandboxed run's process tree. Wakes a caller
     ## blocked in `waitForExit`; the run then unwinds through endRun
     ## (whose pump reap is bounded and never joins a pump that never
-    ## connected). No-op when no run is active.
+    ## connected). Latches when no job exists yet so the run kills
+    ## itself as soon as it is spawned (see interruptPending).
+    interruptPending = true
     if activeJob != 0:
       discard terminateJobObject(activeJob, 1'i32)
 
@@ -235,99 +281,83 @@ when defined(windows):
     planned.add PlannedGrant(key: key, path: path, rights: rights,
                              inherit: inherit)
 
-  proc isPlanned(planned: seq[PlannedGrant]; key: string): bool =
-    for g in planned:
-      if g.key == key: return true
-
-  proc stampAncestors(root: string; sid: winlean.PSID;
-                      planned: seq[PlannedGrant]; stamped: var seq[string]) =
-    ## Traverse grants for the profile ancestors of `root`, so the child
-    ## can reach it. An ancestor this run plans a grant for is left to
-    ## that grant (see the plan in restrictImpl), and one an earlier root
-    ## already walked in this same run is not read again (the default
-    ## policy's project root and Temp root share the whole `C:\Users\me`
-    ## chain).
-    ##
-    ## Every other ancestor is forced back to traverse-only. That
-    ## narrowing is what keeps the fence honest: an ALLOW stamp outlives
-    ## the run (that is what keeps the second command fast), so a run
-    ## whose own root was a profile directory - 3code started in
-    ## `C:\Users\me` under the default policy's `allow .\` - leaves that
-    ## whole directory granted, inherited, for good. Left alone, every
-    ## later run in any project could read and write every file under it,
-    ## policy or no policy: the fence would be a no-op over the entire
-    ## profile. Narrowing also drops the inherited copies the broad ACE
-    ## left on the subtree.
-    ##
-    ## What it must never narrow is an ancestor this same run then grants:
-    ## a directory written twice per run with two different rights
-    ## (traverse as an ancestor, read+execute as the cwd, full as a
-    ## one-level root) makes NTFS reconcile its whole subtree on every
-    ## write - 70-95 s per command on a real profile, measured on Windows
-    ## 11 - and the second stamp undoes the first, so the same cost lands
-    ## again on the next command. See the plan for the fix.
+  proc stampAncestors(root: string; userSid: winlean.PSID;
+                      plannedKeys: openArray[string];
+                      stamped: var seq[string]) =
+    ## Traverse-only grants for the `sandwall` user SID on profile ancestors
+    ## of `root` not already covered by a planned slot grant. Because
+    ## `FILE_TRAVERSE` is non-inheriting, `ensureSidAceExact` uses
+    ## `SetFileSecurityW` (<5 ms even on a 114k-file profile dir) and
+    ## shares a single traverse ACE across all 32 concurrent slots.
     for anc in ancestorsNeedGrant(root):
       let key = anc.toLowerAscii
-      if key in stamped or planned.isPlanned(key): continue
+      if key in stamped or key in plannedKeys: continue
       stamped.add key
-      discard acl.ensureSidAceExact(anc, sid, DWORD(FILE_TRAVERSE), DWORD(0))
+      discard acl.ensureSidAceExact(anc, userSid, DWORD(FILE_TRAVERSE), DWORD(0))
+
+  proc isUnderAny(path: string; roots: openArray[string];
+                  strict = false): bool =
+    for r in roots:
+      if isPathUnder(path, r):
+        if not strict or cmpIgnoreCase(path, r) != 0:
+          return true
+    false
 
   proc restrictImpl*(writable, read: openArray[string];
                      denied: openArray[string];
                      writableSelf, readSelf, deniedSelf: openArray[string]) =
-    ## Stamp ALLOW ACEs for the sandbox user SID on each writable root
-    ## (full access, inherited) and traverse-only ACEs on profile
-    ## ancestors so the child can reach the root. `read` paths get an
-    ## explicit read+execute stamp: system dirs already grant Users
-    ## read, but a readonly path inside a private profile (Temp, home)
-    ## is closed to the sandbox user without one. DENY ACEs for
-    ## deny-narrowing are stamped for rollback after the run.
+    ## Plan and apply filesystem ACLs for this process's exclusive slot group
+    ## (`sandwall-0` .. `sandwall-31`), reconciling against the slot's grant
+    ## ledger so stale grants from prior projects or removed rules are revoked.
     ##
-    ## `writableSelf` / `readSelf` are the policy's one-level roots
-    ## (written without a trailing separator). An ACE without
-    ## inheritance grants the object itself and nothing under it - the
-    ## DACL equivalent of a Seatbelt `literal` - so the root and each
-    ## direct file entry in it are stamped that way, and the directories
-    ## in it are left alone. `deniedSelf` is a non-inheriting DENY ACE on
-    ## the path itself.
-    ##
-    ## Existing ACEs are brought back in line with this run's policy,
-    ## not just ORed onto the old ones: ALLOW stamps persist across runs
-    ## (re-stamping every root on every command would cost a subtree walk
-    ## each time), so a path granted writable by an earlier, wider policy
-    ## must be narrowed when the current one grants it less. Every
-    ## decision is therefore collected into `planned` first, by the
-    ## path's role, and each directory is written once: two stamps that
-    ## disagree about one directory cost a subtree reconcile each, on
-    ## every single run.
+    ## Profile ancestors get traverse-only (`FILE_TRAVERSE`, non-inheriting,
+    ## <5 ms via `SetFileSecurityW`) for the `sandwall` user SID. All project
+    ## and policy grants target `activeLease.sid` (never the shared `sandwall`
+    ## user SID), so concurrent sessions stay read+write isolated.
     let norm = paths.normalize
-    let sid = sandboxUserSid()
-    var planned: seq[PlannedGrant] = @[]
+    let userSid = sandboxUserSid()
+    let cwd = norm(getCurrentDir())
+    ensureSlotLease(cwd)
+    let slotSid = activeLease.sid
+    let sharedTemp = norm(getTempDir()).strip(leading = false, chars = {'\\', '/'})
+    let slotTemp = norm(slots.slotTempDir(activeLease.slot))
 
-    # A writable rule for a path that does not exist (a build dir not yet
-    # created, a typo, a stale profile the policy still names) cannot be
-    # stamped: readDacl raises on a missing object and would kill the
-    # whole run. Skip it instead. Creation inside the sandbox goes
-    # through an allowed ancestor's inheritable ACE, so a writable
-    # project root still yields writable new subdirs; with no allowed
-    # ancestor the create fails exactly as the deny intends. The same
-    # goes for a readonly rule on a path that was never created (a guard
-    # on a repo .sandbox): a no-op, not a killed run.
+    var planned: seq[PlannedGrant] = @[]
+    var writableSubtreeRoots: seq[string] = @[]
+
     for p in writable:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
       if not dirExists(n) and not fileExists(n): continue
-      planned.plan(n, acl.FILE_ALL_ACCESS,
+      if sharedTemp.len > 0 and cmpIgnoreCase(n, sharedTemp) == 0:
+        # Never walk the shared 28k-file %LOCALAPPDATA%\Temp subtree per slot:
+        # give the slot non-inheriting full access on Temp itself (4 ms, lets
+        # direct Temp creates inherit TokenDefaultDacl) plus a clean per-slot
+        # Temp subdir that TEMP/TMP points to.
+        planned.plan(n, acl.FILE_ALL_ACCESS, DWORD(0))
+        planned.plan(slotTemp, acl.FILE_ALL_ACCESS,
+          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+        writableSubtreeRoots.add slotTemp
+      else:
+        planned.plan(n, acl.FILE_ALL_ACCESS,
+          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+        writableSubtreeRoots.add n
+
+    # Always grant the isolated per-slot temp dir so child TEMP/TMP works.
+    if slotTemp.len > 0 and dirExists(slotTemp):
+      planned.plan(slotTemp, acl.FILE_ALL_ACCESS,
         DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+
+    var readSubtree: seq[string] = @[]
     for p in read:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
       if not dirExists(n) and not fileExists(n): continue
-      planned.plan(n, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
-        DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
-    # One-level roots: the object itself plus the files directly in it,
-    # each without inheritance (this object only). The skip list keeps a
-    # later one-level deny from being re-granted here.
+      readSubtree.add n
+      if not isUnderAny(n, writableSubtreeRoots, strict = true):
+        planned.plan(n, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
+          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+
     var selfSkip: seq[string] = @[]
     for d in denied:
       let dn = norm(d)
@@ -343,6 +373,7 @@ when defined(windows):
         if cn.len == 0 or cn == "\\": continue
         if not dirExists(cn) and not fileExists(cn): continue
         planned.plan(cn, acl.FILE_ALL_ACCESS, DWORD(0))
+    var readOneLevel: seq[string] = @[]
     for p in readSelf:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
@@ -350,54 +381,58 @@ when defined(windows):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
         if not dirExists(cn) and not fileExists(cn): continue
-        planned.plan(cn, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
-          DWORD(0))
-    # The spawn hands this process's cwd to the child as its working
-    # directory, and that has to work even when no rule names it (a
-    # policy without `allow .\`, a launcher started outside its own
-    # project). CreateProcessWithLogonW refuses a working directory the
-    # new user cannot read with ERROR_DIRECTORY (267) - traverse alone is
-    # not enough - so read+execute is planned there, this directory only,
-    # no inheritance: it makes the cwd reachable and listable, never
-    # writable and never a grant for what is under it. A cwd that IS a
-    # root of this run already has a wider grant planned, and that wins.
-    let cwd = norm(getCurrentDir())
+        readOneLevel.add cn
+        if not isUnderAny(cn, writableSubtreeRoots, strict = true):
+          planned.plan(cn,
+            DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE), DWORD(0))
+
     if cwd.len > 0 and cwd != "\\" and dirExists(cwd):
       planned.plan(cwd, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
         DWORD(0))
 
-    # Ancestors first, so a directory this run grants is never first
-    # narrowed as someone's ancestor, then the planned grants.
-    var stamped: seq[string] = @[]
+    var desiredKeys: seq[string] = @[]
+    var desiredPaths: seq[string] = @[]
     for g in planned:
-      stampAncestors(g.path, sid, planned, stamped)
-    for g in planned:
-      # A redundant inherited FILE_ALL_ACCESS stamp walks the subtree and
-      # can take minutes under Defender; ensureSidAceExact writes only
-      # when the ACE is missing or narrower than this run asks.
-      discard acl.ensureSidAceExact(g.path, sid, g.rights, g.inherit)
+      desiredKeys.add g.key
+      desiredPaths.add g.path
 
+    # 1. Traverse-only on profile ancestors for `sandwall` user SID (fast).
+    var stampedAnc: seq[string] = @[]
+    for g in planned:
+      stampAncestors(g.path, userSid, desiredKeys, stampedAnc)
+
+    # 2. Reconcile slot ledger: revoke stale `slotSid` grants no longer in plan.
+    slots.reconcileLedger(activeLease, desiredKeys, desiredPaths)
+
+    # 3. Apply planned grants for `slotSid`.
+    for g in planned:
+      discard acl.ensureSidAceExact(g.path, slotSid, g.rights, g.inherit)
+
+    # 4. Read-only paths sitting under a writable root need an explicit
+    #    temporary DENY write/delete ACE for `slotSid` (NTFS unions ALLOWs,
+    #    so an explicit RX alone cannot subtract inherited FullControl).
+    for n in readSubtree:
+      if isUnderAny(n, writableSubtreeRoots, strict = true):
+        acl.stampDenyWrite(n, slotSid, inherit = dirExists(n))
+        denyStamped.add n
+    for n in readOneLevel:
+      if isUnderAny(n, writableSubtreeRoots, strict = true):
+        acl.stampDenyWrite(n, slotSid, inherit = false)
+        denyStamped.add n
+
+    # 5. Per-run DENY narrowing for `slotSid`, rolled back in endRun().
     for d in deniedSelf:
       let dn = norm(d)
       if dn.len == 0 or dn == "\\": continue
       if not dirExists(dn) and not fileExists(dn): continue
-      acl.stampAce(dn, sid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
+      acl.stampAce(dn, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
       denyStamped.add dn
 
     for d in denied:
       let n = norm(d)
       if n.len == 0 or n == "\\": continue
-      # A deny on a not-yet-existing path cannot be stamped - but under
-      # an allowed root the child WOULD create it through the parent's
-      # inheritable ALLOW, and the deny would never bite (per-file ask
-      # rules were shadowed that way: `echo x > vault/out.txt` under
-      # allow ./ + ask ./vault/out.txt exited 0 silently). Materialize
-      # the target first - a file when it carries an extension, a
-      # directory otherwise - stamp the DENY on it, and roll the empty
-      # artifact back in endRun. A missing parent keeps the old skip:
-      # creating the chain just to deny its leaf changes too much of
-      # the tree the user can see.
       if not dirExists(n) and not fileExists(n):
+        if not isUnderAny(n, writableSubtreeRoots): continue
         if not dirExists(n.parentDir): continue
         try:
           if splitFile(n).ext.len > 0: writeFile(n, "")
@@ -405,33 +440,33 @@ when defined(windows):
           denyPreCreated.add(n)
         except CatchableError:
           continue
-      acl.stampAce(n, sid, acl.denyAccess, acl.FILE_ALL_ACCESS)
-      denyStamped.add(n)
+      let inh =
+        if dirExists(n): DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+        else: DWORD(0)
+      acl.stampAce(n, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, inh)
+      denyStamped.add n
 
   proc endRun() =
-    ## Unwind one run's side effects: close the stdout pipe (the pump
-    ## thread sees EOF and exits, the env var pointed at a dead pipe)
-    ## and remove the DENY ACEs stamped for this run. Both best-effort
-    ## - cleanup of the rest must not abort on one failure.
+    ## Unwind one run's side effects: close the stdout pipe and remove the
+    ## temporary DENY ACEs stamped for this slot. Both best-effort.
+    interruptPending = false
     stdio.closeRelay(relayPipe)
     putenv("NIMBOX_OUT_PIPE", "")
+    delEnv("NIMBOX_CMD")
+    delEnv("NIMBOX_DISABLE_SIDS")
     if denyStamped.len == 0: return
-    let sid = sandboxUserSid()
+    let slotSid = if activeLease.slot >= 0: activeLease.sid else: sandboxUserSid()
     let paths = denyStamped
     denyStamped = @[]
     let preCreated = denyPreCreated
     denyPreCreated = @[]
     for p in paths:
       try:
-        acl.removeSidAces(p, sid)
+        acl.removeSidDenyAces(p, slotSid)
       except CatchableError as e:
         stderr.writeLine("sandwall windows-user: deny rollback failed on " &
           p & ": " & e.msg)
       if p notin preCreated: continue
-      # The run started with this path absent. Delete the materialized
-      # placeholder again when nothing landed in it (a denied creation
-      # must not leave an empty file behind); content written through a
-      # grant outlives the run.
       try:
         if fileExists(p):
           if getFileSize(p) == 0'i64: removeFile(p)
@@ -495,39 +530,14 @@ when defined(windows):
     relayPipe = stdio.createRelayPipe(tag)
     try:
       putenv("NIMBOX_OUT_PIPE", relayPipe.childName)
-      # Do not re-exec 3code.exe as the relay: Nim -d:ssl loads libssl
-      # at process init, before main, and the sandwall user cannot
-      # LoadLibrary the sibling DLLs (verified: child exits 1, parent
-      # waits forever). cmd.exe as the CPLW image works (exit 0, writes
-      # as sandwall). Attach the named pipe by path so cmd opens it
-      # itself; handle inheritance does not cross the logon boundary.
-      # Start the pump after CPLW so a client will connect (a pump with
-      # no client hangs endRun: ConnectNamedPipe + closeHandle).
-      # The inner command travels via the environment, not the command
-      # line: quoteCmdLine escapes embedded quotes for the C runtime
-      # (\"), which cmd.exe's own parser does not honor. Inline, the
-      # nested quotes toggle cmd's quote state and the inner redirects
-      # leak out as cmd operators - cmd then tried to resolve the bash
-      # script's POSIX path as its own stdin redirect, died with "the
-      # network path was not found" before ever opening the output
-      # pipe, and the parent's pump parked in ConnectNamedPipe forever
-      # (the Windows "tool call holds forever"). With /v:on the
-      # !VAR! expansion happens after operator parsing, so the command
-      # text reaches the child byte-for-byte. The program token is
-      # force-quoted: cmd re-parses the expanded line, and when argv[0]
-      # carries no spaces quoteCmdLine leaves it bare - the leading
-      # unquoted token then leaves cmd's quote tracking out of step
-      # with the \" escapes further right, and every spawn of a
-      # space-free bash path (a bundled PortableGit tree) died with
-      # "The filename, directory name, or volume label syntax is
-      # incorrect" before bash ever ran.
-      var quoted = quoteCmdLine(cmd)
-      if cmd.len > 0 and cmd[0].len > 0 and '"' notin cmd[0] and
-          ' ' notin cmd[0]:
-        quoted = "\"" & cmd[0] & "\"" & quoted[cmd[0].len .. ^1]
-      putenv("NIMBOX_CMD", quoted)
-      let wrapped = "cmd.exe /v:on /c !NIMBOX_CMD! >" &
-        relayPipe.childName & " 2>&1"
+      ensureSlotLease(paths.normalize(getCurrentDir()))
+      let relayExe = resolveRelayExe()
+      putenv("NIMBOX_CMD", quoteCmdLine(cmd))
+      putenv("NIMBOX_DISABLE_SIDS", activeLease.disableSids)
+      # CreateProcessWithLogonW caps lpCommandLine at 1024 chars, so the
+      # disabled slot SID list travels via NIMBOX_DISABLE_SIDS (like NIMBOX_CMD).
+      let wrapped = quoteCmdLine([relayExe, relayPipe.childName,
+        activeLease.sidStr])
       let cmdW = newWideCString(wrapped)
       let userW = newWideCString(winuser.sandwallUserName)
       let domW = newWideCString(".")
@@ -536,20 +546,28 @@ when defined(windows):
       var si: STARTUPINFO
       zeroMem(addr si, sizeof(si))
       si.cb = DWORD(sizeof(si))
-      # Belt and suspenders with CREATE_NO_WINDOW below: wShowWindow is
-      # what the console host reads when it does create a window. CPLW
-      # is documented to default to CREATE_NEW_CONSOLE and older builds
-      # ignore CREATE_NO_WINDOW there.
       si.dwFlags = STARTF_USESHOWWINDOW
       si.wShowWindow = int16(SW_HIDE)
-      # lpDesktop stays NULL: with the winsta0 + default-desktop ACL
-      # grants from setup in place, NULL lets the child init in the
-      # caller's desktop. An explicit "winsta0\default" instead made
-      # console-subsystem children die at loader init with 0xC0000142
-      # (verified on Win11 26100).
       var pi: PROCESS_INFORMATION
       zeroMem(addr pi, sizeof(pi))
+      # Point child TEMP/TMP/TMPDIR at the isolated per-slot temp dir while
+      # snapshotting the live environment block, then restore the parent env.
+      let slotTemp = slots.slotTempDir(activeLease.slot)
+      let hadTemp = existsEnv("TEMP")
+      let prevTemp = getEnv("TEMP")
+      let hadTmp = existsEnv("TMP")
+      let prevTmp = getEnv("TMP")
+      let hadTmpDir = existsEnv("TMPDIR")
+      let prevTmpDir = getEnv("TMPDIR")
+      if slotTemp.len > 0:
+        putenv("TEMP", slotTemp)
+        putenv("TMP", slotTemp)
+        putenv("TMPDIR", slotTemp)
       let envW = buildEnvBlockW()
+      if slotTemp.len > 0:
+        if hadTemp: putenv("TEMP", prevTemp) else: delEnv("TEMP")
+        if hadTmp: putenv("TMP", prevTmp) else: delEnv("TMP")
+        if hadTmpDir: putenv("TMPDIR", prevTmpDir) else: delEnv("TMPDIR")
       # A NULL env would hand the child a fresh (nearly empty) block;
       # the live block needs CREATE_UNICODE_ENVIRONMENT or CPLW
       # rejects it with 87. CPLW also defaults to CREATE_NEW_CONSOLE and
@@ -608,6 +626,9 @@ when defined(windows):
       if assignProcessToJobObject(job, pi.hProcess) == 0:
         discard closeHandle(pi.hProcess)
         fail("AssignProcessToJobObject")
+      if interruptPending:
+        interruptPending = false
+        discard terminateJobObject(job, 1'i32)
       stdio.pumpRelay(relayPipe)
       pi.hProcess
     except CatchableError:
@@ -643,11 +664,12 @@ when defined(windows):
 
 
 proc backendSupported*(): bool =
-  ## True when the sandbox user exists and credentials are readable.
+  ## True when the sandbox user, its 32 concurrent slot groups, and stored
+  ## credentials are all in place.
   when defined(windows):
     try:
       let (ok, _) = winuser.loadSandwallCred()
-      ok and winuser.sidString().len > 0
+      ok and winuser.sidString().len > 0 and winuser.slotGroupsReady()
     except CatchableError:
       false
   else:

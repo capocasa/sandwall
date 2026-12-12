@@ -28,7 +28,8 @@ elif defined(macosx):
 elif defined(windows):
   import ./rtoken
   export rtoken.backendSupported, rtoken.backendName,
-         rtoken.interruptActiveRun
+         rtoken.interruptActiveRun, rtoken.setRelayExe,
+         rtoken.activeSlotTempDir
 
 proc restrict*(writable: openArray[string]; read: openArray[string] = [];
                denied: openArray[string] = [];

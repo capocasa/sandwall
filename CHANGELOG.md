@@ -5,6 +5,29 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Fixed
+
+- Windows: isolate concurrent and sequential sandboxed sessions across
+  32 local slot groups (`sandwall-0` .. `sandwall-31`) under the single
+  `sandwall` user, using `CreateRestrictedToken(WRITE_RESTRICTED)` with
+  `SidsToDisable` via the minimal zero-DLL `sandwall-relay.exe` launcher
+  and a per-slot grant ledger (`slots.nim`). Blocks sibling-project reads
+  and writes, blocks writes to `C:\`, `C:\Users\Public`, and
+  `C:\ProgramData`, enforces read-only paths strictly under writable
+  roots with temporary `FILE_DENY_WRITE` ACEs, uses isolated per-slot
+  temp directories, preserves `SE_DACL_PROTECTED` during fast
+  `SetFileSecurityW` non-inheriting ACL writes (dropping profile-root
+  ancestor updates from ~46 s to <5 ms), and prevents `setup` from
+  recursively granting broad user directories like `%USERPROFILE%`.
+
+- Windows: an interrupt that lands before a sandboxed run's Job exists
+  (during `restrict`'s ACL stamping) is latched by
+  `interruptActiveRun` and fired right after the child is assigned
+  to its Job, instead of being dropped. The latch is consumed at
+  that fire and cleared in `endRun`, so it cannot leak into the next
+  run.
+
+
 ### Changed
 
 - The policy file's depth is now spelled by a trailing separator. `allow

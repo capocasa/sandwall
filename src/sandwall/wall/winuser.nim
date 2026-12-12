@@ -34,6 +34,7 @@ when defined(windows):
 
   const
     sandwallUserName* = "sandwall"
+    sandwallSlotCount* = 32
     passwordLen = 32
     # URL-safe base64-ish alphabet, 64 chars so password bytes map
     # uniformly (256 = 4 * 64) and nothing needs shell quoting.
@@ -51,6 +52,8 @@ when defined(windows):
     UF_DONT_EXPIRE_PASSWD = 0x10000'u32
     USER_PRIV_USER = 1'u32
     NERR_USER_EXISTS = 2224'u32
+    NERR_GROUP_EXISTS = 2223'u32
+    ERROR_ALIAS_EXISTS = 1379'u32
 
     # LogonUserW
     LOGON32_LOGON_NETWORK_CLEARTEXT = 3'u32
@@ -107,6 +110,9 @@ when defined(windows):
       cbData: DWORD
       pbData: ptr byte
 
+    LOCALGROUP_INFO_0 {.bycopy.} = object
+      lgrpi0Name: WideCString
+
     LOCALGROUP_MEMBERS_INFO_3 {.bycopy.} = object
       lgrpi3DomainAndName: WideCString
 
@@ -140,6 +146,10 @@ when defined(windows):
   proc setSecurityInfo(handle: Handle; objType: int32;
       secInfo: DWORD; sidOwner, sidGroup: winffi.PSID; dacl, sacl: acl.PACL): DWORD
       {.stdcall, dynlib: "advapi32", importc: "SetSecurityInfo".}
+
+  proc netLocalGroupAdd(serverName: WideCString; level: DWORD;
+      buf: pointer; parmErr: ptr DWORD): DWORD {.stdcall, dynlib: "netapi32",
+      importc: "NetLocalGroupAdd".}
 
   proc netLocalGroupAddMembers(serverName: WideCString;
       groupName: WideCString; level: DWORD; buf: pointer;
@@ -289,10 +299,13 @@ when defined(windows):
       return nil
     cast[winffi.PSID](sid)
 
-  proc sidString*(): string =
-    ## SID string of the sandwall user, "" when the user does not
-    ## exist.
-    let sid = userSid()
+  func slotGroupName*(slot: int): string =
+    ## Local group name for concurrent sandbox slot `slot` (0 ..< sandwallSlotCount).
+    "sandwall-" & $slot
+
+  proc sidStringFor*(account: string): string =
+    ## SID string for a local user or group account, "" when absent.
+    let sid = userSid(account)
     if sid == nil: return ""
     defer: dealloc(sid)
     var str: WideCString
@@ -300,6 +313,30 @@ when defined(windows):
       fail("ConvertSidToStringSidW")
     defer: localFree(str)
     $str
+
+  proc sidString*(): string =
+    ## SID string of the sandwall user, "" when the user does not exist.
+    sidStringFor(sandwallUserName)
+
+  var slotGroupSidsCache: seq[string] = @[]
+
+  proc allSlotGroupSidStrings*(): seq[string] =
+    ## Cached SID strings for all `sandwall-0` .. `sandwall-<N-1>` groups.
+    ## Returns empty when setup has not created the full slot pool yet.
+    if slotGroupSidsCache.len == sandwallSlotCount:
+      return slotGroupSidsCache
+    var sids = newSeq[string](sandwallSlotCount)
+    for i in 0 ..< sandwallSlotCount:
+      let s = sidStringFor(slotGroupName(i))
+      if s.len == 0:
+        return @[]
+      sids[i] = s
+    slotGroupSidsCache = sids
+    sids
+
+  proc slotGroupsReady*(): bool =
+    ## True when all concurrent sandbox slot groups exist.
+    allSlotGroupSidStrings().len == sandwallSlotCount
 
   proc grantDesktopAccess*(user: string): DWORD =
     ## Grant `user` access to the interactive window station (winsta0)
@@ -470,6 +507,97 @@ when defined(windows):
       dir = splitFile(dir).dir
     true
 
+  proc ensureSlotGroups() =
+    ## Create the 32 local slot groups (`sandwall-0` .. `sandwall-31`) and
+    ## add the single `sandwall` user to every group. Concurrent sessions
+    ## disable all non-owned groups via `CreateRestrictedToken(SidsToDisable)`
+    ## so each session only holds read+write access to its own slot's paths.
+    for i in 0 ..< sandwallSlotCount:
+      let gname = slotGroupName(i)
+      let wname = newWideCString(gname)
+      var info = LOCALGROUP_INFO_0(lgrpi0Name: wname)
+      var parmErr: DWORD
+      let rc = netLocalGroupAdd(nil, 0'i32, addr info, addr parmErr)
+      if rc != 0 and rc != DWORD(NERR_GROUP_EXISTS) and
+          rc != DWORD(ERROR_ALIAS_EXISTS):
+        raise newException(OSError,
+          "sandwall winuser: NetLocalGroupAdd(" & gname & ") failed " &
+          "(netapi error " & $rc & ")")
+      netLocalGroupAddMems(gname, sandwallUserName)
+    slotGroupSidsCache = @[]
+
+  proc cleanupLegacySandwallAces() =
+    ## Strip stale explicit `sandwall` user ACEs left by pre-slot versions.
+    ## Under the slot-group model, `sandwall` (TokenUser) stays in
+    ## RestrictedSids for MSYS2's signal pipe, so any lingering `sandwall`
+    ## ALLOW ACE on user projects or 3code config would leak across all slots.
+    let sid = userSid(sandwallUserName)
+    if sid == nil: return
+    defer: dealloc(sid)
+    # 1. Strip any stale sandwall ACE on C:\ (non-inheriting fast write).
+    try:
+      if dirExists(r"C:\"):
+        acl.removeSidAces(r"C:\", sid)
+    except CatchableError: discard
+    # 2. Strip any stale sandwall ACE on %APPDATA%\3code\config (API keys).
+    let appData = getEnv("APPDATA", "")
+    if appData.len > 0:
+      let cfg = appData / "3code" / "config"
+      if fileExists(cfg):
+        try: acl.removeSidAces(cfg, sid)
+        except CatchableError: discard
+    # 3. Narrow %USERPROFILE% itself back to non-inheriting FILE_TRAVERSE
+    #    (guards against an older setup run from %USERPROFILE%\3code.exe
+    #    that stamped inheritable RX on the whole profile) and strip stale
+    #    sandwall ACEs on direct entries of %USERPROFILE% except AppData.
+    let home = getEnv("USERPROFILE", "")
+    if home.len > 0 and dirExists(home):
+      try:
+        discard acl.ensureSidAceExact(home, sid,
+          DWORD(acl.FILE_TRAVERSE), DWORD(0))
+      except CatchableError: discard
+      try:
+        for kind, entry in walkDir(home, relative = false):
+          let base = extractFilename(entry).toLowerAscii
+          if base == "appdata":
+            try:
+              discard acl.ensureSidAceExact(entry, sid,
+                DWORD(acl.FILE_TRAVERSE), DWORD(0))
+            except CatchableError: discard
+          else:
+            try: acl.removeSidAces(entry, sid)
+            except CatchableError: discard
+      except CatchableError: discard
+    # 4. Narrow %LOCALAPPDATA%\Temp back to traverse-only for `sandwall`
+    #    (slots use isolated Temp\3code-sw-slot-<k> dirs instead).
+    let localAppData = getEnv("LOCALAPPDATA", "")
+    if localAppData.len > 0:
+      let tmp = localAppData / "Temp"
+      if dirExists(tmp):
+        try:
+          discard acl.ensureSidAceExact(tmp, sid,
+            DWORD(acl.FILE_TRAVERSE), DWORD(0))
+        except CatchableError: discard
+
+  proc isBroadUserDir(dir: string): bool =
+    ## True when `dir` is a drive root or a broad user directory where
+    ## stamping inheritable `sandwall:(RX)` would expose private user files
+    ## (e.g. running `C:\Users\me\3code.exe setup` directly from `%USERPROFILE%`).
+    let norm = dir.strip(leading = false, chars = {'\\', '/'}).toLowerAscii
+    if norm.len <= 2 or (norm.len == 3 and norm[1] == ':'):
+      return true
+    let home = getEnv("USERPROFILE", "").strip(
+      leading = false, chars = {'\\', '/'}).toLowerAscii
+    if home.len == 0:
+      return false
+    if norm == home:
+      return true
+    for sub in ["desktop", "documents", "downloads", "appdata",
+                r"appdata\local", r"appdata\roaming", r"appdata\local\temp"]:
+      if norm == home & "\\" & sub:
+        return true
+    false
+
   proc setupSandwallUser*(): string =
     ## Elevated, idempotent: create the sandwall user (or reset its
     ## password), store the password DPAPI-protected, return the SID
@@ -534,6 +662,7 @@ when defined(windows):
     # loader init). "Users" is the standard non-admin membership; the
     # ACL sandbox still denies everything not explicitly granted.
     netLocalGroupAddMems("Users", sandwallUserName)
+    ensureSlotGroups()
     # Window station + desktop access: without it a cross-session CPLW
     # child of a console-subsystem exe hangs at loader init or dies
     # 0xC0000142 (verified on Win11; see grantDesktopAccess).
@@ -542,21 +671,27 @@ when defined(windows):
       raise newException(OSError,
         "sandwall winuser: desktop grant failed (error " & $drc & ")")
     # The sandbox user must be able to execute the tools the sandboxed
-    # children run: the calling binary (it re-execs as the stdio relay)
-    # and, when present, the bundled MSYS2 tree 3code's bash tool uses.
-    # These live under the invoking user's private profile, whose ACLs
-    # deny every other account; grant read+execute (and traverse on the
-    # ancestors) once here instead of on every run.
+    # children run: the calling binary, bundled PortableGit, and legacy
+    # MSYS2. These live under the invoking user's private profile, whose
+    # ACLs deny every other account; grant read+execute (and traverse on
+    # the ancestors) once here instead of on every run.
+    cleanupLegacySandwallAces()
     let self = getAppFilename()
     discard grantExecute(self)
-    # Sibling OpenSSL DLLs + cacert.pem sit next to 3code.exe. A file
-    # ACE on the exe does not cover them; without RX the sandwall-user
-    # re-exec dies at loader init ("could not load libssl") and the
-    # parent waits forever on the relay.
-    discard grantExecute(parentDir(self))
-    let msys = getEnv("LOCALAPPDATA", "") & r"\3code\msys64"
-    if dirExists(msys):
-      discard grantExecute(msys)
+    let selfDir = parentDir(self)
+    if not isBroadUserDir(selfDir):
+      discard grantExecute(selfDir)
+    let localAppDataBase = getEnv("LOCALAPPDATA", "")
+    if localAppDataBase.len > 0:
+      let appBin = localAppDataBase / "3code" / "bin"
+      if dirExists(appBin):
+        discard grantExecute(appBin)
+      let bundledGit = localAppDataBase / "3code" / "git"
+      if dirExists(bundledGit):
+        discard grantExecute(bundledGit)
+      let msys = localAppDataBase / "3code" / "msys64"
+      if dirExists(msys):
+        discard grantExecute(msys)
     # Deny the sandwall account read of its own credential file. Machine
     # scope means a readable blob is a decryptable blob, and a child that
     # learned its password could CreateProcessWithLogonW itself a fresh

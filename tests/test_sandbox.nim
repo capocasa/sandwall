@@ -9,6 +9,8 @@
 ## Run via `nimble test`.
 
 import std/[os, osproc, unittest, strutils]
+when defined(windows):
+  import std/streams
 
 # --------------------------------------------------------------------------
 # helpers
@@ -144,10 +146,13 @@ suite "sandwall CLI (sandboxed exec)":
       createDir(a / "sub")
       writeFile(a / "sub" / "deep.txt", "deep")
       let rules = rulesFile("onelevel", "ask /\nallow " & a & "\n")
-      check: execCmd(sw(rules, "cat " & (a / "in.txt").quoteShell)) == 0
-      check: execCmd(sw(rules, "cat " & (a / "sub" / "deep.txt").quoteShell)) != 0
+      check: execCmd(sw(rules, catCmd(a / "in.txt"))) == 0
+      check: execCmd(sw(rules, catCmd(a / "sub" / "deep.txt"))) != 0
       # the directory itself is listable: the rule names it
-      check: execCmd(sw(rules, "ls " & a.quoteShell)) == 0
+      when defined(windows):
+        check: execCmd(sw(rules, "cmd /c dir /b " & a.quoteShell)) == 0
+      else:
+        check: execCmd(sw(rules, "ls " & a.quoteShell)) == 0
 
   # posix-only: targets /usr/bin, which has no Windows analogue.
   when not defined(windows):
@@ -400,6 +405,77 @@ suite "sandwall CLI (sandboxed exec)":
         check: rc == 0
         check: "p=http://127.0.0.1:" in outp   # proxy env inherited
         check: "OFFLINE" in outp               # direct egress fenced
+
+    test "readonly path under a writable root blocks writes and rolls back":
+      # NTFS unions ALLOW ACEs, so an explicit RX alone cannot subtract
+      # inherited FullControl from a parent writable root. The backend
+      # stamps a temporary FILE_DENY_WRITE ACE and strips it in endRun().
+      backendGuard:
+        let rw = tempDir("ro-under-rw")
+        let guard = rw / "guard.txt"
+        writeFile(guard, "keep")
+        let rules = rulesFile("ro-under-rw",
+          "allow " & rw & "/\nreadonly " & guard & "\n")
+        check: swIn(rw, rules, catCmd(guard)) == 0
+        let wrc = swIn(rw, rules, redirectCmd(guard))
+        check: wrc != 0
+        check: readFile(guard) == "keep"
+        # DENY rolled back: host still owns and can overwrite the file.
+        writeFile(guard, "host-ok")
+        check: readFile(guard) == "host-ok"
+
+    test "write-restricted token blocks C:\\Users\\Public and C:\\ProgramData":
+      backendGuard:
+        let a = tempDir("wrestrict")
+        let rules = rulesFile("wrestrict", "allow " & a & "/\n")
+        let tag = $getCurrentProcessId()
+        let pub = r"C:\Users\Public\sandwall_test_" & tag & ".txt"
+        let pd = r"C:\ProgramData\sandwall_test_" & tag & ".txt"
+        try:
+          check: swIn(a, rules, redirectCmd(pub)) != 0
+          check: not fileExists(pub)
+          check: swIn(a, rules, redirectCmd(pd)) != 0
+          check: not fileExists(pd)
+        finally:
+          try: removeFile(pub) except CatchableError: discard
+          try: removeFile(pd) except CatchableError: discard
+
+    test "concurrent sessions stay read and write isolated across slots":
+      backendGuard:
+        let a = tempDir("conc-a")
+        let b = tempDir("conc-b")
+        writeFile(a / "secret.txt", "SECRET_A")
+        writeFile(b / "secret.txt", "SECRET_B")
+        let batA = a / "run.cmd"
+        let batB = b / "run.cmd"
+        writeFile(batA, "@echo off\r\nping -n 2 127.0.0.1 >NUL\r\n" &
+          "echo OK > \"" & (a / "own.txt") & "\"\r\n" &
+          "echo LEAK > \"" & (b / "from_a.txt") & "\" 2>NUL\r\n" &
+          "type \"" & (b / "secret.txt") & "\" 2>NUL\r\n")
+        writeFile(batB, "@echo off\r\nping -n 2 127.0.0.1 >NUL\r\n" &
+          "echo OK > \"" & (b / "own.txt") & "\"\r\n" &
+          "echo LEAK > \"" & (a / "from_b.txt") & "\" 2>NUL\r\n" &
+          "type \"" & (a / "secret.txt") & "\" 2>NUL\r\n")
+        let rulesA = rulesFile("conc-a", "allow " & a & "/\n")
+        let rulesB = rulesFile("conc-b", "allow " & b & "/\n")
+        let pA = startProcess(sandwallExe(), workingDir = a,
+          args = [rulesA, "--", "cmd", "/c", batA],
+          options = {poStdErrToStdOut})
+        let pB = startProcess(sandwallExe(), workingDir = b,
+          args = [rulesB, "--", "cmd", "/c", batB],
+          options = {poStdErrToStdOut})
+        let outA = pA.outputStream.readAll()
+        let outB = pB.outputStream.readAll()
+        discard pA.waitForExit()
+        discard pB.waitForExit()
+        pA.close()
+        pB.close()
+        check: fileExists(a / "own.txt")
+        check: fileExists(b / "own.txt")
+        check: not fileExists(b / "from_a.txt")
+        check: not fileExists(a / "from_b.txt")
+        check: "SECRET_B" notin outA
+        check: "SECRET_A" notin outB
 
   when defined(linux):
     test "host rules fence the network (allowed via proxy, direct blocked)":

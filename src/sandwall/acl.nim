@@ -78,21 +78,33 @@ when defined(windows):
 
     PACL* = pointer
 
+    SECURITY_DESCRIPTOR {.bycopy.} = object
+      data: array[64, byte]
+
   const
     # SECURITY_INFORMATION flags (winnt.h)
     DACL_SECURITY_INFORMATION* = 0x00000004
+    SECURITY_DESCRIPTOR_REVISION = 1'i32
+    SE_DACL_AUTO_INHERITED = 0x0400'u16
+    SE_DACL_PROTECTED = 0x1000'u16
+    SE_DACL_CONTROL_MASK = SE_DACL_AUTO_INHERITED or SE_DACL_PROTECTED
 
     # File access masks (winnt.h)
     FILE_GENERIC_READ*    = 0x00120089'i32
     FILE_GENERIC_EXECUTE* = 0x001200A0'i32
     FILE_ALL_ACCESS*      = 0x001F01FF'i32
     FILE_TRAVERSE*        = 0x20'i32
+    # Write + append + EA/attr write + delete/delete-child + ACL/owner write.
+    # Used for temporary DENY ACEs on read-only guards under a writable root.
+    FILE_DENY_WRITE*      = 0x000D0156'i32
 
     # ACL inheritance flags (winnt.h), shared by the stamping callers
     # that do not use the Inheritance enum.
     OBJECT_INHERIT_ACE* = 0x1'i32
     CONTAINER_INHERIT_ACE* = 0x2'i32
     SUB_CONTAINERS_AND_OBJECTS_INHERIT* = 0x3'i32
+    INHERITED_ACE_FLAG = 0x10'i32
+    INHERIT_BITS = DWORD(CONTAINER_INHERIT_ACE) or DWORD(OBJECT_INHERIT_ACE)
 
   # SetEntriesInAcl merges one or more EXPLICIT_ACCESS into a new ACL. We pass
   # the old ACL as nil so it builds a fresh one from our entries.
@@ -121,6 +133,25 @@ when defined(windows):
   proc addAce(acl: PACL; aceRevision, startingAceIndex: DWORD; aceList: pointer;
       aceListLength: DWORD): WINBOOL {.stdcall, dynlib: "advapi32",
       importc: "AddAce".}
+
+  proc initializeSecurityDescriptor(sd: pointer; rev: DWORD): WINBOOL {.stdcall,
+      dynlib: "advapi32", importc: "InitializeSecurityDescriptor".}
+
+  proc setSecurityDescriptorDacl(sd: pointer; daclPresent: WINBOOL; dacl: PACL;
+      daclDefaulted: WINBOOL): WINBOOL {.stdcall, dynlib: "advapi32",
+      importc: "SetSecurityDescriptorDacl".}
+
+  proc getSecurityDescriptorControl(sd: pointer; control: ptr uint16;
+      revision: ptr DWORD): WINBOOL {.stdcall, dynlib: "advapi32",
+      importc: "GetSecurityDescriptorControl".}
+
+  proc setSecurityDescriptorControl(sd: pointer; controlBitsOfInterest,
+      controlBitsToSet: uint16): WINBOOL {.stdcall, dynlib: "advapi32",
+      importc: "SetSecurityDescriptorControl".}
+
+  proc setFileSecurityW(fileName: WideCString; secInfo: DWORD;
+      sd: pointer): WINBOOL {.stdcall, dynlib: "advapi32",
+      importc: "SetFileSecurityW".}
 
   # IsEqualSid/EqualSid/RtlEqualMemory are all compiler intrinsics on Windows
   # (none exported from any dll - "could not import"), so compare SIDs in pure
@@ -158,7 +189,7 @@ when defined(windows):
     result.trustee.pMultipleTrustee = nil
     result.trustee.multipleTrusteeOperation = 0  # NO_MULTIPLE_TRUSTEE
     result.trustee.trusteeForm = trusteeIsSid
-    result.trustee.trusteeType = trusteeIsUser
+    result.trustee.trusteeType = trusteeIsUnknown
     result.trustee.ptstrName = sid
 
   proc readDacl(path: string; oldDacl: ptr PACL): pointer =
@@ -179,7 +210,8 @@ when defined(windows):
     sd
 
   proc writeDacl(path: string; acl: PACL) =
-    ## Write `acl` as the new DACL for `path`. Raises OSError on failure.
+    ## Write `acl` as the new DACL for `path`, letting advapi32 propagate
+    ## inheritable ACE changes to the subtree. Raises OSError on failure.
     aclDbg("write", path)
     let wpathObj = newWideCString(path)
     let wpath: WideCString = wpathObj
@@ -190,11 +222,94 @@ when defined(windows):
         "sandwall windows-acl: SetNamedSecurityInfo failed on " & path &
         " (error " & $rc & ")")
 
+  proc writeDaclFast(path: string; acl: PACL; origSd: pointer) =
+    ## Write `acl` onto `path` itself without advapi32's recursive subtree
+    ## propagation, preserving SE_DACL_PROTECTED / SE_DACL_AUTO_INHERITED
+    ## from `origSd` so protected profile roots like C:\Users\<me> never lose
+    ## their `D:PAI` protection flag. Drops non-inheriting ancestor writes on
+    ## a 114k-file profile from ~46 s to <5 ms. Raises OSError on failure.
+    aclDbg("write", path)
+    var sd: SECURITY_DESCRIPTOR
+    if initializeSecurityDescriptor(addr sd,
+        DWORD(SECURITY_DESCRIPTOR_REVISION)) == 0:
+      fail("InitializeSecurityDescriptor(" & path & ")")
+    if setSecurityDescriptorDacl(addr sd, 1, acl, 0) == 0:
+      fail("SetSecurityDescriptorDacl(" & path & ")")
+    if not origSd.isNil:
+      var ctrl: uint16 = 0
+      var rev: DWORD = 0
+      if getSecurityDescriptorControl(origSd, addr ctrl, addr rev) != 0:
+        let keep = ctrl and SE_DACL_CONTROL_MASK
+        if setSecurityDescriptorControl(addr sd, SE_DACL_CONTROL_MASK, keep) == 0:
+          fail("SetSecurityDescriptorControl(" & path & ")")
+    let wpathObj = newWideCString(path)
+    let wpath: WideCString = wpathObj
+    if setFileSecurityW(wpath, DWORD(DACL_SECURITY_INFORMATION), addr sd) == 0:
+      raise newException(OSError,
+        "sandwall windows-acl: SetFileSecurityW failed on " & path &
+        " (error " & $getLastError() & ")")
+
+  proc writeDaclAuto(path: string; acl: PACL; origSd: pointer; propagate: bool) =
+    if propagate:
+      writeDacl(path, acl)
+    else:
+      writeDaclFast(path, acl, origSd)
+
+  proc rebuildDaclWithoutSid(path: string; oldDacl: PACL; sid: PSID;
+      filterType: int): tuple[acl: PACL; removed: int; hadInherit: bool] =
+    ## Build a fresh ACL copying every ACE from `oldDacl` except explicit
+    ## (non-inherited) ACEs for `sid` matching `filterType` (-1 = all,
+    ## 0 = ACCESS_ALLOWED only, 1 = ACCESS_DENIED only). Caller deallocs
+    ## `result.acl`.
+    let aceCount =
+      if oldDacl.isNil: 0
+      else: int(cast[ptr uint16](cast[uint](oldDacl) + 4)[])
+    var keepSize = 0
+    for i in 0 ..< aceCount:
+      var ace: pointer = nil
+      if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
+      let aceType = int(cast[ptr uint8](cast[uint](ace) + 0)[])
+      let aceFlags = DWORD(cast[ptr uint8](cast[uint](ace) + 1)[])
+      let aceSize = int(cast[ptr uint16](cast[uint](ace) + 2)[])
+      let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
+      let isExplicitOurs =
+        (aceFlags and DWORD(INHERITED_ACE_FLAG)) == 0 and
+        sameSid(aceSid, sid) and
+        (filterType < 0 or aceType == filterType)
+      if isExplicitOurs:
+        inc result.removed
+        if (aceFlags and INHERIT_BITS) != 0:
+          result.hadInherit = true
+      else:
+        keepSize += aceSize
+    let newSize = 8 + keepSize
+    let newAcl = cast[PACL](alloc0(newSize))
+    cast[ptr uint8](newAcl)[] = 2  # ACL_REVISION
+    cast[ptr uint16](cast[uint](newAcl) + 2)[] = uint16(newSize)
+    cast[ptr uint16](cast[uint](newAcl) + 4)[] = 0
+    for i in 0 ..< aceCount:
+      var ace: pointer = nil
+      if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
+      let aceType = int(cast[ptr uint8](cast[uint](ace) + 0)[])
+      let aceFlags = DWORD(cast[ptr uint8](cast[uint](ace) + 1)[])
+      let aceSize = DWORD(cast[ptr uint16](cast[uint](ace) + 2)[])
+      let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
+      let isExplicitOurs =
+        (aceFlags and DWORD(INHERITED_ACE_FLAG)) == 0 and
+        sameSid(aceSid, sid) and
+        (filterType < 0 or aceType == filterType)
+      if not isExplicitOurs:
+        if addAce(newAcl, DWORD(2), DWORD(-1), ace, aceSize) == 0:
+          dealloc(newAcl)
+          raise newException(OSError,
+            "sandwall windows-acl: AddAce(rebuild) failed on " & path &
+            " (error " & $getLastError() & ")")
+    result.acl = newAcl
+
   proc mergeDaclEntry(path: string; sid: PSID; mode: ACCESS_MODE;
       rights: DWORD; inheritance: DWORD) =
-    ## Merge one EXPLICIT_ACCESS into `path`'s live DACL (grant or revoke).
-    ## Reads the DACL, applies SetEntriesInAcl against it (preserving every
-    ## other ACE), writes the result back. Raises OSError on any failed step.
+    ## Merge one EXPLICIT_ACCESS into `path`'s live DACL (grant or deny).
+    ## Non-inheriting writes use SetFileSecurityW to skip subtree walks.
     var oldDacl: PACL = nil
     let sd = readDacl(path, addr oldDacl)
     defer: localFree(sd)
@@ -208,9 +323,8 @@ when defined(windows):
     if getEnv("SWDBG").len > 0:
       stderr.writeLine("SWDBG aclstamp mode=" & $mode & " rights=0x" &
         rights.toHex & " inherit=0x" & inheritance.toHex & " " & path)
-    # SetEntriesInAcl allocates with LocalAlloc; LocalFree releases it.
     defer: localFree(newAcl)
-    writeDacl(path, newAcl)
+    writeDaclAuto(path, newAcl, sd, (inheritance and INHERIT_BITS) != 0)
 
   proc stampAce*(path: string; sid: PSID; mode: ACCESS_MODE;
       rights: DWORD; inheritance = DWORD(subContainersAndObjectsInherit)) =
@@ -219,6 +333,13 @@ when defined(windows):
     ## re-stamping the same grant is safe (SetEntriesInAcl merges).
     ## Raises OSError on any failed step.
     mergeDaclEntry(path, sid, mode, rights, inheritance)
+
+  proc stampDenyWrite*(path: string; sid: PSID; inherit = false) =
+    ## Stamp a DENY ACE covering write, append, delete, and metadata-edit
+    ## rights while keeping read+execute intact (for read-only guards under
+    ## a writable root).
+    let inh = if inherit: DWORD(SUB_CONTAINERS_AND_OBJECTS_INHERIT) else: DWORD(0)
+    mergeDaclEntry(path, sid, denyAccess, DWORD(FILE_DENY_WRITE), inh)
 
   proc hasSidAce*(path: string; sid: PSID; rights: DWORD;
       inheritance: DWORD): bool =
@@ -231,97 +352,55 @@ when defined(windows):
     let sd = readDacl(path, addr oldDacl)
     defer: localFree(sd)
     if oldDacl.isNil: return false
-    # ACL header: AclRevision(+0), Sbz1(+1), AclSize(+2), AceCount(+4).
-    # ACE header: AceType(+0), AceFlags(+1), AceSize(+2), Mask(+4), Sid(+8).
     let aceCount = int(cast[ptr uint16](cast[uint](oldDacl) + 4)[])
     for i in 0 ..< aceCount:
       var ace: pointer = nil
       if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
-      # AceType at +0: 0 = ACCESS_ALLOWED_ACE_TYPE
       if cast[ptr uint8](cast[uint](ace) + 0)[] != 0: continue
       let aceMask = cast[ptr DWORD](cast[uint](ace) + 4)[]
       let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
       if not sameSid(aceSid, sid): continue
-      # GENERIC_ALL (0x10000000) from an (F) ACE covers FILE_ALL_ACCESS.
       const genericAll = 0x10000000'i32
       if (aceMask and genericAll) == DWORD(genericAll): return true
       if (aceMask and rights) != rights: continue
-      # Inheritance bits on a just-written ACE can differ from the
-      # requested flags (container inherit vs object inherit after
-      # SetNamedSecurityInfo). Any covering ALLOW ACE is enough to
-      # skip a multi-minute subtree walk.
       discard inheritance
       return true
     false
 
-  proc removeSidAces*(path: string; sid: PSID) =
-    ## Strip every ACE whose trustee SID equals `sid` from `path`'s DACL.
-    ## SetEntriesInAcl/REVOKE_ACCESS is NOT usable here: on this Windows 11
-    ## build it leaves behind a ghost ACCESS_DENIED (mask 0) ACE for the
-    ## trustee instead of deleting it (verified by probe p80). So we rebuild
-    ## the DACL manually: copy every ACE whose trustee is NOT our SID into a
-    ## fresh ACL with AddAce, preserving order (deny-before-allow semantics)
-    ## and every other trustee. Raises OSError on failure.
+  proc removeSidAcesFiltered(path: string; sid: PSID; filterType: int): bool =
     var oldDacl: PACL = nil
     let sd = readDacl(path, addr oldDacl)
     defer: localFree(sd)
+    let built = rebuildDaclWithoutSid(path, oldDacl, sid, filterType)
+    defer: dealloc(built.acl)
+    if built.removed == 0:
+      return false
+    writeDaclAuto(path, built.acl, sd, built.hadInherit)
+    true
 
-    # Compute the surviving size and count, skipping our SID's ACEs.
-    let aceCount = cast[ptr uint16](cast[uint](oldDacl) + 4)[]
-    var keepSize = 0
-    var keepCount = 0
-    for i in 0 ..< int(aceCount):
-      var ace: pointer = nil
-      if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
-      let aceSize = int(cast[ptr uint16](cast[uint](ace) + 2)[])
-      let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
-      if sameSid(aceSid, sid):
-        continue  # ours - drop it
-      keepSize += aceSize
-      keepCount += 1
+  proc removeSidAces*(path: string; sid: PSID) =
+    ## Strip every explicit ACE whose trustee SID equals `sid` from `path`'s
+    ## DACL. No-op (0 writes) when `sid` has no explicit ACE on `path`. Uses
+    ## SetFileSecurityW when no removed ACE was inheritable.
+    discard removeSidAcesFiltered(path, sid, -1)
 
-    # New ACL header (8 bytes) + the kept ACE bodies, built by AddAce so the
-    # header fields (revision, size, count) stay consistent.
-    let newSize = 8 + keepSize
-    let newAcl = cast[PACL](alloc0(newSize))
-    defer: dealloc(newAcl)
-    # ACL_REVISION = 2 (a plain discretionary ACL).
-    cast[ptr uint8](newAcl)[] = 2
-    cast[ptr uint16](cast[uint](newAcl) + 2)[] = uint16(newSize)
-    cast[ptr uint16](cast[uint](newAcl) + 4)[] = 0  # AddAce maintains AceCount
-    for i in 0 ..< int(aceCount):
-      var ace: pointer = nil
-      if getAce(oldDacl, DWORD(i), addr ace) == 0: continue
-      let aceSize = DWORD(cast[ptr uint16](cast[uint](ace) + 2)[])
-      let aceSid = cast[PSID](cast[pointer](cast[uint](ace) + 8))
-      if sameSid(aceSid, sid):
-        continue
-      # MAXDWORD start index = append, preserving order.
-      if addAce(newAcl, DWORD(2), DWORD(-1), ace, aceSize) == 0:
-        raise newException(OSError,
-          "sandwall windows-acl: AddAce(rebuild) failed on " & path &
-          " (error " & $getLastError() & ")")
-    writeDacl(path, newAcl)
+  proc removeSidDenyAces*(path: string; sid: PSID) =
+    ## Strip only explicit ACCESS_DENIED ACEs for `sid`, leaving any ALLOW
+    ## ACEs untouched. Used for per-run DENY rollback.
+    discard removeSidAcesFiltered(path, sid, 1)
 
   proc ensureSidAceExact*(path: string; sid: PSID; rights: DWORD;
       inheritance: DWORD): bool =
-    ## Make `sid`'s ALLOW ACEs on `path` grant exactly `rights` with
-    ## `inheritance`, and nothing more: add the ACE when it is missing,
-    ## and replace a broader grant an earlier run left behind (ALLOW
-    ## stamps outlive the run by design, so a root that was once granted
-    ## in full keeps granting it forever unless something shrinks it).
-    ## Only an ACE granting bits outside `rights`, or inheriting into
-    ## the subtree `rights` was not asked to cover, counts as broader: an
-    ## ACE whose mask is a subset of `rights` is left alone, so the
-    ## no-op case costs one DACL read and never the NTFS subtree walk a
-    ## redundant write triggers. Returns true when the DACL changed.
+    ## Make `sid`'s explicit ALLOW ACE on `path` grant exactly `rights` with
+    ## `inheritance`, and nothing more. Performs at most ONE DACL write, and
+    ## uses SetFileSecurityW (no subtree walk) whenever neither any removed
+    ## ACE nor the new ACE is inheritable. Returns true when the DACL changed.
     var oldDacl: PACL = nil
     let sd = readDacl(path, addr oldDacl)
     defer: localFree(sd)
     var exact = false
     var broader = false
     if not oldDacl.isNil:
-      # ACL header AceCount(+4); ACE Mask(+4), AceFlags(+1), Sid(+8).
       let aceCount = int(cast[ptr uint16](cast[uint](oldDacl) + 4)[])
       for i in 0 ..< aceCount:
         var ace: pointer = nil
@@ -331,25 +410,29 @@ when defined(windows):
         if not sameSid(aceSid, sid): continue
         let aceMask = cast[ptr DWORD](cast[uint](ace) + 4)[]
         let aceFlags = DWORD(cast[ptr uint8](cast[uint](ace) + 1)[])
-        const inherBits = DWORD(CONTAINER_INHERIT_ACE) or
-          DWORD(OBJECT_INHERIT_ACE)
-        # An inherited ACE is the parent's grant: the system recomputes it
-        # on every write, so it cannot be rewritten from here - narrowing
-        # the parent is what removes it - and counting it as broader would
-        # trigger a pointless subtree walk on every run.
-        const aceInherited = DWORD(0x10)
-        if (aceFlags and aceInherited) != 0: continue
+        if (aceFlags and DWORD(INHERITED_ACE_FLAG)) != 0: continue
         if (aceMask and not rights) != 0 or
-            (aceFlags and inherBits) != (inheritance and inherBits):
+            (aceFlags and INHERIT_BITS) != (inheritance and INHERIT_BITS):
           broader = true
         elif (aceMask and rights) == rights:
           exact = true
-    if broader:
-      removeSidAces(path, sid)
-      stampAce(path, sid, grantAccess, rights, inheritance)
-      return true
-    if exact: return false
-    stampAce(path, sid, grantAccess, rights, inheritance)
+    if exact and not broader:
+      return false
+    let built = rebuildDaclWithoutSid(path, oldDacl, sid, 0)
+    defer: dealloc(built.acl)
+    var ea = buildExplicitAccess(sid, grantAccess, rights, inheritance)
+    var newAcl: PACL = nil
+    let rc = setEntriesInAcl(1, addr ea, built.acl, addr newAcl)
+    if rc != 0:
+      raise newException(OSError,
+        "sandwall windows-acl: SetEntriesInAcl failed on " & path &
+        " (error " & $rc & ")")
+    if getEnv("SWDBG").len > 0:
+      stderr.writeLine("SWDBG aclstamp mode=grantAccess rights=0x" &
+        rights.toHex & " inherit=0x" & inheritance.toHex & " " & path)
+    defer: localFree(newAcl)
+    let needPropagate = built.hadInherit or ((inheritance and INHERIT_BITS) != 0)
+    writeDaclAuto(path, newAcl, sd, needPropagate)
     true
 
 proc backendSupported*(): bool =
