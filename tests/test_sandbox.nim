@@ -503,6 +503,14 @@ suite "sandwall CLI (sandboxed exec)":
         check: swIn(a, rules, r"cmd /c dir /b C:\Users") != 0
         check: swIn(a, rules, r"cmd /c dir /b C:\Users\Public") != 0
         check: swIn(a, rules, r"cmd /c dir /b C:\ProgramData") != 0
+        # Explicitly granting C:\ (readonly or allow) lifts the root list-deny
+        # for that run and restores it afterward.
+        let rulesRoC = rulesFile("list-roc", "allow " & a & "/\nreadonly C:\\\n")
+        check: swIn(a, rulesRoC, r"cmd /c dir /b C:\") == 0
+        let rulesRwC = rulesFile("list-rwc", "allow " & a & "/\nallow C:\\\n")
+        check: swIn(a, rulesRwC, r"cmd /c dir /b C:\") == 0
+        # After endRun() restores the list-deny, default policy denies C:\ again.
+        check: swIn(a, rules, r"cmd /c dir /b C:\") != 0
 
   when defined(linux):
     test "host rules fence the network (allowed via proxy, direct blocked)":

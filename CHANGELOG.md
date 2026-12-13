@@ -7,6 +7,11 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Windows: when a policy explicitly grants a hardened shared root (`C:\`,
+  `C:\Users`, `C:\ProgramData`) via `allow` or `readonly`, temporarily lift
+  `sandwall`'s non-inheriting `DENY FILE_LIST_DIRECTORY` ACE for the run and
+  restore it in `endRun()`, and never walk those shared roots with
+  inheritable `(OI)(CI)` ACEs.
 - Windows: block directory listing on fixed drive roots (`C:\`, etc.),
   `C:\Users`, `C:\Users\Public`, and `C:\ProgramData` by disabling
   `INTERACTIVE`, `BATCH`, `SERVICE`, and `Authenticated Users` in

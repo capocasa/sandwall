@@ -183,6 +183,11 @@ when defined(windows):
   var denyStamped: seq[string] = @[]
     ## Deny paths stamped this run; rolled back after the child exits.
 
+  var rootListDenyLifted: seq[string] = @[]
+    ## Hardened shared root paths (drive roots, Users, ProgramData) whose
+    ## `sandwall` DENY FILE_LIST_DIRECTORY ACE was temporarily lifted for a
+    ## run that explicitly granted them; restored in endRun().
+
   var denyPreCreated: seq[string] = @[]
     ## Deny targets that did not exist when the run started and were
     ## materialized (empty) so the DENY ACE has an object to stamp on.
@@ -300,6 +305,32 @@ when defined(windows):
       stamped.add key
       discard acl.ensureSidAceExact(anc, userSid, DWORD(FILE_TRAVERSE), DWORD(0))
 
+  proc isHardenedSharedRoot(path: string): bool =
+    ## True for shared system root directories that `setup` hardens with a
+    ## non-inheriting DENY FILE_LIST_DIRECTORY ACE for `sandwall` (drive
+    ## roots like `C:\`, `%SystemDrive%\Users`, and `%ProgramData%`).
+    ## Never walk these trees with inheritable `(OI)(CI)` ACEs; lift their
+    ## `sandwall` list-deny temporarily when the policy explicitly grants them.
+    let norm = path.replace('/', '\\').strip(
+      leading = false, chars = {'\\'}).toLowerAscii
+    if norm.len == 2 and norm[1] == ':':
+      return true
+    let sysDrive = getEnv("SystemDrive", "C:").strip(
+      leading = false, chars = {'\\', '/'}).toLowerAscii
+    if sysDrive.len > 0 and norm == sysDrive & r"\users":
+      return true
+    let progData = getEnv("ProgramData", r"C:\ProgramData").strip(
+      leading = false, chars = {'\\', '/'}).toLowerAscii
+    if progData.len > 0 and norm == progData:
+      return true
+    false
+
+  proc addUniquePath(dst: var seq[string]; path: string) =
+    let key = path.toLowerAscii
+    for existing in dst:
+      if existing.toLowerAscii == key: return
+    dst.add path
+
   proc isUnderAny(path: string; roots: openArray[string];
                   strict = false): bool =
     for r in roots:
@@ -329,6 +360,7 @@ when defined(windows):
 
     var planned: seq[PlannedGrant] = @[]
     var writableSubtreeRoots: seq[string] = @[]
+    var liftedCandidates: seq[string] = @[]
 
     for p in writable:
       let n = norm(p)
@@ -343,6 +375,13 @@ when defined(windows):
         planned.plan(slotTemp, acl.FILE_ALL_ACCESS,
           DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
         writableSubtreeRoots.add slotTemp
+      elif isHardenedSharedRoot(n):
+        # Never walk an entire drive root / Users / ProgramData with (OI)(CI).
+        # Grant non-inheriting access on the root itself and lift `sandwall`'s
+        # root list-deny for the duration of this run.
+        planned.plan(n, acl.FILE_ALL_ACCESS, DWORD(0))
+        liftedCandidates.addUniquePath(n)
+        writableSubtreeRoots.add n
       else:
         planned.plan(n, acl.FILE_ALL_ACCESS,
           DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
@@ -358,6 +397,12 @@ when defined(windows):
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
       if not dirExists(n) and not fileExists(n): continue
+      if isHardenedSharedRoot(n):
+        # Shared roots already grant BUILTIN\Users:(RX); lifting `sandwall`'s
+        # non-inheriting list-deny exposes read/list without walking the drive,
+        # while WRITE_RESTRICTED keeps writes blocked.
+        liftedCandidates.addUniquePath(n)
+        continue
       readSubtree.add n
       if not isUnderAny(n, writableSubtreeRoots, strict = true):
         planned.plan(n, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
@@ -382,6 +427,10 @@ when defined(windows):
           DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
         writableSubtreeRoots.add slotTemp
         continue
+      if isHardenedSharedRoot(n):
+        planned.plan(n, acl.FILE_ALL_ACCESS, DWORD(0))
+        liftedCandidates.addUniquePath(n)
+        continue
       for c in selfEntries(n, selfSkip):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
@@ -391,6 +440,9 @@ when defined(windows):
     for p in readSelf:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
+      if isHardenedSharedRoot(n):
+        liftedCandidates.addUniquePath(n)
+        continue
       for c in selfEntries(n, selfSkip):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
@@ -420,7 +472,31 @@ when defined(windows):
 
     # 3. Apply planned grants for `slotSid`.
     for g in planned:
-      discard acl.ensureSidAceExact(g.path, slotSid, g.rights, g.inherit)
+      if isHardenedSharedRoot(g.path):
+        try:
+          discard acl.ensureSidAceExact(g.path, slotSid, g.rights, g.inherit)
+        except CatchableError as e:
+          stderr.writeLine("sandwall windows-user: could not grant shared root " &
+            g.path & " (elevated privileges required): " & e.msg)
+      else:
+        discard acl.ensureSidAceExact(g.path, slotSid, g.rights, g.inherit)
+
+    # 3b. Temporarily lift `sandwall`'s setup-time DENY FILE_LIST_DIRECTORY ACE
+    #     on any hardened shared root explicitly granted by this policy, and
+    #     restore it in endRun().
+    for r in liftedCandidates:
+      var isDenied = false
+      for sk in selfSkip:
+        if cmpIgnoreCase(r, sk) == 0:
+          isDenied = true
+          break
+      if isDenied: continue
+      try:
+        if acl.stripSidDenyAces(r, userSid):
+          rootListDenyLifted.addUniquePath(r)
+      except CatchableError as e:
+        stderr.writeLine("sandwall windows-user: could not lift root " &
+          "list-deny on " & r & " (elevated privileges required): " & e.msg)
 
     # 4. Read-only paths sitting under a writable root need an explicit
     #    temporary DENY write/delete ACE for `slotSid` (NTFS unions ALLOWs,
@@ -468,6 +544,17 @@ when defined(windows):
     putenv("NIMBOX_OUT_PIPE", "")
     delEnv("NIMBOX_CMD")
     delEnv("NIMBOX_DISABLE_SIDS")
+    if rootListDenyLifted.len > 0:
+      let uSid = sandboxUserSid()
+      let lifted = rootListDenyLifted
+      rootListDenyLifted = @[]
+      for p in lifted:
+        try:
+          acl.stampAce(p, uSid, acl.denyAccess,
+            DWORD(acl.FILE_LIST_DIRECTORY), DWORD(0))
+        except CatchableError as e:
+          stderr.writeLine("sandwall windows-user: root list-deny restore " &
+            "failed on " & p & ": " & e.msg)
     if denyStamped.len == 0: return
     let slotSid = if activeLease.slot >= 0: activeLease.sid else: sandboxUserSid()
     let paths = denyStamped

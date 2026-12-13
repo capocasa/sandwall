@@ -395,6 +395,11 @@ when defined(windows):
     ## ACEs untouched. Used for per-run DENY rollback.
     discard removeSidAcesFiltered(path, sid, 1)
 
+  proc stripSidDenyAces*(path: string; sid: PSID): bool =
+    ## Strip only explicit ACCESS_DENIED ACEs for `sid`, returning true when
+    ## at least one DENY ACE was removed.
+    removeSidAcesFiltered(path, sid, 1)
+
   proc ensureSidAceExact*(path: string; sid: PSID; rights: DWORD;
       inheritance: DWORD): bool =
     ## Make `sid`'s explicit ALLOW ACE on `path` grant exactly `rights` with
