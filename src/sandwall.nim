@@ -192,6 +192,13 @@ filesystem policy are enforced with no setup step.
           echo "ac fence:   installed=", ast.installed, " filters=", ast.filters
           if st.hint.len > 0: echo "  ", st.hint
           if ast.hint.len > 0: echo "  ", ast.hint
+          case setupState()
+          of ssReady:
+            echo "slots:      ready (", sandwallSlotCount, " groups)"
+          of ssNeedsUpgrade:
+            echo "slots:      missing (existing setup needs upgrade; run 'sandwall setup' again)"
+          of ssNotSetUp:
+            echo "slots:      not set up (run 'sandwall setup')"
           return 0
         if "--uninstall" in args:
           uninstallFence()

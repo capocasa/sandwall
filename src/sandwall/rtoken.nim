@@ -681,11 +681,7 @@ proc backendSupported*(): bool =
   ## True when the sandbox user, its 32 concurrent slot groups, and stored
   ## credentials are all in place.
   when defined(windows):
-    try:
-      let (ok, _) = winuser.loadSandwallCred()
-      ok and winuser.sidString().len > 0 and winuser.slotGroupsReady()
-    except CatchableError:
-      false
+    winuser.setupState() == winuser.ssReady
   else:
     false
 

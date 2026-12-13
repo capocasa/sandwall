@@ -334,9 +334,27 @@ when defined(windows):
     slotGroupSidsCache = sids
     sids
 
+  type
+    SetupState* = enum
+      ssNotSetUp      ## sandwall user or credentials missing
+      ssNeedsUpgrade  ## sandwall user + creds exist, but 32 slot groups are missing
+      ssReady         ## sandwall user + creds + all 32 slot groups ready
+
   proc slotGroupsReady*(): bool =
     ## True when all concurrent sandbox slot groups exist.
     allSlotGroupSidStrings().len == sandwallSlotCount
+
+  proc setupState*(): SetupState =
+    ## Inspect Windows sandbox setup state without spawning any process.
+    try:
+      let (ok, _) = loadSandwallCred()
+      if not ok or sidString().len == 0:
+        return ssNotSetUp
+      if not slotGroupsReady():
+        return ssNeedsUpgrade
+      ssReady
+    except CatchableError:
+      ssNotSetUp
 
   proc grantDesktopAccess*(user: string): DWORD =
     ## Grant `user` access to the interactive window station (winsta0)
@@ -526,7 +544,45 @@ when defined(windows):
       netLocalGroupAddMems(gname, sandwallUserName)
     slotGroupSidsCache = @[]
 
-  proc cleanupLegacySandwallAces() =
+  proc isBroadUserDir(dir: string): bool =
+    ## True when `dir` is a drive root or a broad user directory where
+    ## stamping inheritable `sandwall:(RX)` would expose private user files
+    ## (e.g. running `C:\Users\me\3code.exe setup` directly from `%USERPROFILE%`).
+    let norm = dir.strip(leading = false, chars = {'\\', '/'}).toLowerAscii
+    if norm.len <= 2 or (norm.len == 3 and norm[1] == ':'):
+      return true
+    let home = getEnv("USERPROFILE", "").strip(
+      leading = false, chars = {'\\', '/'}).toLowerAscii
+    if home.len == 0:
+      return false
+    if norm == home:
+      return true
+    for sub in ["desktop", "documents", "downloads", "appdata",
+                r"appdata\local", r"appdata\roaming", r"appdata\local\temp"]:
+      if norm == home & "\\" & sub:
+        return true
+    false
+
+  proc isBundledToolPath(path: string): bool =
+    ## True when `path` is inside the bundled 3code tool directories
+    ## (%LOCALAPPDATA%\3code\{bin,git,msys64}) so legacy cleanup does not
+    ## strip-and-re-walk 30k-file PortableGit/MSYS2 trees unnecessarily.
+    let localAppData = getEnv("LOCALAPPDATA", "").strip(
+      leading = false, chars = {'\\', '/'}).toLowerAscii
+    if localAppData.len == 0: return false
+    let norm = path.replace('/', '\\').strip(
+      leading = false, chars = {'\\'}).toLowerAscii
+    for sub in [r"\3code\bin", r"\3code\git", r"\3code\msys64"]:
+      let prefix = localAppData & sub
+      if norm == prefix or norm.startsWith(prefix & "\\"):
+        return true
+    false
+
+  proc cleanupLegacySandwallAces*(extraPaths: openArray[string] = @[]) =
+    ## TODO: Remove this legacy pre-slot ACE cleanup once pre-0.5.26 Windows
+    ## installations (which stamped explicit `sandwall` user ACEs instead of
+    ## per-slot group ACEs) are retired.
+    ##
     ## Strip stale explicit `sandwall` user ACEs left by pre-slot versions.
     ## Under the slot-group model, `sandwall` (TokenUser) stays in
     ## RestrictedSids for MSYS2's signal pipe, so any lingering `sandwall`
@@ -578,27 +634,23 @@ when defined(windows):
           discard acl.ensureSidAceExact(tmp, sid,
             DWORD(acl.FILE_TRAVERSE), DWORD(0))
         except CatchableError: discard
+    # 5. Strip stale explicit `sandwall` user ACEs on caller-supplied paths
+    #    (e.g. historical nested project directories or other drives that the
+    #    single-level %USERPROFILE% scan above does not reach).
+    var seen: seq[string] = @[]
+    for rawPath in extraPaths:
+      let p = rawPath.strip()
+      if p.len == 0: continue
+      let key = p.replace('/', '\\').strip(
+        leading = false, chars = {'\\'}).toLowerAscii
+      if key.len == 0 or key in seen: continue
+      seen.add key
+      if isBroadUserDir(p) or isBundledToolPath(p): continue
+      if not dirExists(p) and not fileExists(p): continue
+      try: acl.removeSidAces(p, sid)
+      except CatchableError: discard
 
-  proc isBroadUserDir(dir: string): bool =
-    ## True when `dir` is a drive root or a broad user directory where
-    ## stamping inheritable `sandwall:(RX)` would expose private user files
-    ## (e.g. running `C:\Users\me\3code.exe setup` directly from `%USERPROFILE%`).
-    let norm = dir.strip(leading = false, chars = {'\\', '/'}).toLowerAscii
-    if norm.len <= 2 or (norm.len == 3 and norm[1] == ':'):
-      return true
-    let home = getEnv("USERPROFILE", "").strip(
-      leading = false, chars = {'\\', '/'}).toLowerAscii
-    if home.len == 0:
-      return false
-    if norm == home:
-      return true
-    for sub in ["desktop", "documents", "downloads", "appdata",
-                r"appdata\local", r"appdata\roaming", r"appdata\local\temp"]:
-      if norm == home & "\\" & sub:
-        return true
-    false
-
-  proc setupSandwallUser*(): string =
+  proc setupSandwallUser*(extraCleanupPaths: openArray[string] = @[]): string =
     ## Elevated, idempotent: create the sandwall user (or reset its
     ## password), store the password DPAPI-protected, return the SID
     ## string for wfp.installFence.
@@ -675,7 +727,7 @@ when defined(windows):
     # MSYS2. These live under the invoking user's private profile, whose
     # ACLs deny every other account; grant read+execute (and traverse on
     # the ancestors) once here instead of on every run.
-    cleanupLegacySandwallAces()
+    cleanupLegacySandwallAces(extraCleanupPaths)
     let self = getAppFilename()
     discard grantExecute(self)
     let selfDir = parentDir(self)

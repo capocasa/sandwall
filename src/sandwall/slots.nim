@@ -140,9 +140,14 @@ when defined(windows):
     ## the least-recently-used unlocked slot.
     let allSids = winuser.allSlotGroupSidStrings()
     if allSids.len != winuser.sandwallSlotCount:
-      raise newException(OSError,
-        "sandwall windows-slots: sandbox slot groups are not set up; " &
-        "run `3code setup` once (elevated)")
+      let hint =
+        if winuser.sidString().len > 0:
+          "sandbox setup needs an upgrade (missing slot groups); " &
+          "run `3code setup` again (elevated)"
+        else:
+          "sandbox slot groups are not set up; " &
+          "run `3code setup` once (elevated)"
+      raise newException(OSError, "sandwall windows-slots: " & hint)
 
     let ownerKey = ownerDir.toLowerAscii
     var metas = newSeq[LedgerMeta](winuser.sandwallSlotCount)

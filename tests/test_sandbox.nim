@@ -477,6 +477,23 @@ suite "sandwall CLI (sandboxed exec)":
         check: "SECRET_B" notin outA
         check: "SECRET_A" notin outB
 
+    test "setupState reports ssReady and cleanupLegacySandwallAces strips nested extraPaths":
+      backendGuard:
+        check: setupState() == ssReady
+        let base = tempDir("legacy-clean")
+        let nested = base / "deep" / "proj"
+        let other = tempDir("legacy-other")
+        createDir(nested)
+        writeFile(nested / "secret.txt", "LEGACY_SECRET")
+        # Simulate a pre-0.5.26 explicit `sandwall` user ACE on a nested project.
+        check: grantExecute(nested)
+        let rules = rulesFile("legacy-other", "allow " & other & "/\n")
+        # Before cleanup, the legacy `sandwall` user ACE leaks into another slot.
+        check: swIn(other, rules, catCmd(nested / "secret.txt")) == 0
+        # After cleanup with extraPaths, the stale `sandwall` ACE is gone.
+        cleanupLegacySandwallAces([nested])
+        check: swIn(other, rules, catCmd(nested / "secret.txt")) != 0
+
   when defined(linux):
     test "host rules fence the network (allowed via proxy, direct blocked)":
       # A loopback HTTP one-shot plus a rules file allowing it: curl

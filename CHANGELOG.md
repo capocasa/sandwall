@@ -5,6 +5,15 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+- Windows: export `SetupState` (`ssNotSetUp`, `ssNeedsUpgrade`, `ssReady`)
+  and `setupState()` so callers can distinguish a fresh machine from an
+  existing pre-slot setup that needs `setup` re-run; print slot status in
+  `sandwall setup --status`; and accept `extraCleanupPaths` in
+  `setupSandwallUser` / `cleanupLegacySandwallAces` to strip legacy
+  `sandwall` user ACEs from caller-known nested project directories.
+
 ### Fixed
 
 - Windows: isolate concurrent and sequential sandboxed sessions across
