@@ -3,7 +3,9 @@
 ## A sandboxed command still has to exec, load shared libraries, read random
 ## data, and redirect to /dev/null. These are read-only system directories
 ## and device nodes the OS itself provides, not user data. Each backend
-## auto-adds them inside `restrictImpl`, so callers never pass them.
+## auto-adds them inside `restrictImpl` when `includeBaseline` is true (the
+## default); callers that express the OS baseline directly in their own policy
+## rules pass `includeBaseline = false` to enforce the policy literally.
 ##
 ## Split into read-only (system dirs, libs, binaries, devices like
 ## /dev/urandom) and writable-devices (/dev/null, /dev/tty on systems where
@@ -42,12 +44,17 @@ elif defined(macosx):
   # a caller grant.
   const baselineWrite* = ["/dev/null", "/dev/ptmx"]
 elif defined(windows):
-  # The AppContainer child reads/executes system binaries via the standard
-  # ALL APPLICATION PACKAGES grant already on C:\Windows, so no baseline
-  # stamping is needed (and C:\Windows is protected against our DACL writes
-  # anyway). Writable paths get explicit grants; everything else is denied.
-  const baselineRead*: seq[string] = @[]
-  const baselineWrite* = @[]
+  # The sandbox user reads/executes OS system directories via the standard
+  # BUILTIN\Users:(RX) grant already on Windows and Program Files; those trees
+  # are owned by TrustedInstaller/Administrators and are skipped by rtoken's
+  # ACL stamping rather than walked. Writable paths get explicit grants;
+  # everything else is denied.
+  const baselineRead* = [
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)"
+  ]
+  const baselineWrite*: seq[string] = @[]
 else:
   const baselineRead*: seq[string] = @[]
   const baselineWrite* = @[]

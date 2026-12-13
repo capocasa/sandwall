@@ -79,7 +79,8 @@ proc buildProfile*(writable, read: openArray[string];
                   denied: openArray[string] = [];
                   writableSelf, readSelf, deniedSelf:
                     openArray[string] = [];
-                  egress = true): string =
+                  egress = true;
+                  includeBaseline = true): string =
   ## Assemble the TinyScheme profile. Order is: (deny default), baseline read
   ## allows, caller write allows, caller read allows, then per-policy deny
   ## narrowing. Seatbelt evaluates last-match-wins, so the grammar's own
@@ -109,11 +110,13 @@ proc buildProfile*(writable, read: openArray[string];
 
   # Baseline: system dirs and devices the dynamic linker needs. The
   # baseline paths are OS-specific (defined in baseline.nim) and cover
-  # /usr, /bin, /System, /Library, /dev/*, etc.
-  result.add("(allow file-read*")
-  for p in baselineRead:
-    result.add("\n  (subpath " & quote(p) & ")")
-  result.add(")\n")
+  # /usr, /bin, /System, /Library, /dev/*, etc. Omitted when the caller
+  # supplies the OS baseline explicitly in its own policy rules.
+  if includeBaseline and baselineRead.len > 0:
+    result.add("(allow file-read*")
+    for p in baselineRead:
+      result.add("\n  (subpath " & quote(p) & ")")
+    result.add(")\n")
   # Fork stays usable: shells fork for pipelines, redirects, and
   # external commands (posix_spawn covers the simple cases, but dash
   # falls back to fork() once a redirect is involved, and fork is a
@@ -164,12 +167,13 @@ proc buildProfile*(writable, read: openArray[string];
   # binary under /Library/Developer/CommandLineTools, and brew lives in
   # /opt - both readable per the baseline above. Linux confers no exec
   # restriction at all, so exec-of-the-readable is parity, not widening.
-  result.add("(allow process-exec file-read*\n")
-  for p in baselineRead:
-    result.add("\n  (subpath " & quote(p) & ")")
-  result.add(")\n")
+  if includeBaseline and baselineRead.len > 0:
+    result.add("(allow process-exec file-read*\n")
+    for p in baselineRead:
+      result.add("\n  (subpath " & quote(p) & ")")
+    result.add(")\n")
   # Writable baseline devices (/dev/null).
-  if baselineWrite.len > 0:
+  if includeBaseline and baselineWrite.len > 0:
     result.add("(allow file-write* file-read*")
     for p in baselineWrite:
       result.add("\n  (subpath " & quote(p) & ")")
@@ -311,7 +315,8 @@ proc backendName*(): string = "seatbelt"
 proc restrictImpl*(writable, read: openArray[string];
                     denied: openArray[string];
                     writableSelf, readSelf, deniedSelf: openArray[string];
-                    egress = true) =
+                    egress = true;
+                    includeBaseline = true) =
   ## Confine the calling thread via a Seatbelt profile. Writable paths get
   ## full access, read paths get read + execute (via the file-read* allow on
   ## system dirs that makes exec work), everything else is denied. With
@@ -324,7 +329,8 @@ proc restrictImpl*(writable, read: openArray[string];
     raise newException(OSError,
       "sandwall: seatbelt unavailable (sandbox_init_with_parameters not found)")
   let profile = buildProfile(writable, read, denied,
-                             writableSelf, readSelf, deniedSelf, egress)
+                             writableSelf, readSelf, deniedSelf, egress,
+                             includeBaseline = includeBaseline)
   var errbuf: cstring = nil
   let r = init(profile.cstring, 0'u64, nil, addr errbuf)
   if r != 0:

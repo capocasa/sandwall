@@ -541,12 +541,14 @@ proc checkPath*(rules: openArray[Rule]; path: string): AccessKind =
     if covers(r, path):
       result = r.access
 
-proc resolve*(rules: openArray[Rule]): Resolved =
+proc resolve*(rules: openArray[Rule]; includeBaseline: bool = true): Resolved =
   ## Walk the ordered rules into the consumed form. Last-wins per
   ## canonical path: a later rule for a path supersedes every earlier one
   ## for that same path (case-insensitively on Windows). Deny is the
   ## default for anything unmentioned, so deny rules only matter as
   ## overrides of earlier allows; they drop the path from both lists.
+  ## When `includeBaseline` is false, denies are only kept when they
+  ## narrow a rule explicitly present in `rules` (not `baselineRead`).
   ## Host rules pass through with their access intact (last-wins per
   ## host:port key only collapses repeats of the exact same key); the
   ## wall matcher applies ordering across keys.
@@ -627,7 +629,7 @@ proc resolve*(rules: openArray[Rule]): Resolved =
         if not narrowed:
           for ro in result.readonly:
             if isPathUnder(p, ro): narrowed = true; break
-        if not narrowed:
+        if not narrowed and includeBaseline:
           for b in baselineRead:
             if isPathUnder(p, b): narrowed = true; break
         if not narrowed:

@@ -38,7 +38,8 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
                deniedSelf: openArray[string] = [];
                fenceNet: bool = false; proxyPort: uint16 = 0;
                proxySockPath: string = "";
-               bridgePort: ptr uint16 = nil) =
+               bridgePort: ptr uint16 = nil;
+               includeBaseline: bool = true) =
   ## Confine the calling thread (and all future children).
   ##
   ## `fenceNet` confines network egress to loopback: on Linux by
@@ -92,16 +93,19 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
       except OSError as e:
         stderr.writeLine("sandwall: " & e.msg &
           "; continuing WITHOUT network fencing")
-    # Denies under a baseline root are re-scoped inside Landlock
-    # itself (rules union there, a bind-mask would not help); the
-    # mount-namespace mask is only needed for denies narrowing a
-    # policy rule's own allow/readonly root.
+    # When `includeBaseline` is true, denies under a baseline root are
+    # re-scoped inside Landlock itself (rules union there, a bind-mask
+    # would not help); the mount-namespace mask is only needed for denies
+    # narrowing a policy rule's own allow/readonly root. When
+    # `includeBaseline` is false, every deny in `denied` narrows an
+    # explicit caller root and must be bind-masked.
     var masked: seq[string]
     for d in denied:
       var underBaseline = false
-      for b in baselineRead:
-        if d == b or (d.len > b.len and d.startsWith(b & DirSep)):
-          underBaseline = true; break
+      if includeBaseline:
+        for b in baselineRead:
+          if d == b or (d.len > b.len and d.startsWith(b & DirSep)):
+            underBaseline = true; break
       if not underBaseline: masked.add d
     if masked.len > 0:
       try:
@@ -111,7 +115,8 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
           "; continuing without sub-path deny enforcement")
     try:
       landlock.restrictImpl(writable, read, denied,
-                            writableSelf, readSelf, deniedSelf)
+                            writableSelf, readSelf, deniedSelf,
+                            includeBaseline = includeBaseline)
     except OSError as e:
       # Same backend-unavailable posture as the unshare and mask
       # degrades above: report and continue without this layer. The
@@ -126,7 +131,8 @@ proc restrict*(writable: openArray[string]; read: openArray[string] = [];
   elif defined(macosx):
     seatbelt.restrictImpl(writable, read, denied,
                           writableSelf, readSelf, deniedSelf,
-                          egress = not fenceNet)
+                          egress = not fenceNet,
+                          includeBaseline = includeBaseline)
   elif defined(windows):
     # fenceNet stays a no-op here: the Windows wall is keyed on the
     # sandwall user's SID (wfp.nim) and therefore lives on the spawn
@@ -144,7 +150,8 @@ when defined(posix):
   import ./wall/proxy
 
 proc restrict*(rules: openArray[Rule]; projectDir: string;
-               policyPath: string = ""; verbose = false) =
+               policyPath: string = ""; verbose = false;
+               includeBaseline: bool = true) =
   ## Apply a parsed policy to the calling thread (and all future
   ## children): filesystem rules first, then the network wall.
   ##
@@ -162,10 +169,11 @@ proc restrict*(rules: openArray[Rule]; projectDir: string;
   ## it is the reload path.
   ##
   ## Raises on backend or proxy failure.
-  let r = resolve(rules)
+  let r = resolve(rules, includeBaseline = includeBaseline)
   if r.hosts.len == 0:
     restrict(r.writable, r.readonly, r.denied,
-             r.writableSelf, r.readonlySelf, r.deniedSelf)
+             r.writableSelf, r.readonlySelf, r.deniedSelf,
+             includeBaseline = includeBaseline)
     return
   when defined(posix):
     # The proxy is forked BEFORE any restriction: after restrict it
@@ -193,7 +201,7 @@ proc restrict*(rules: openArray[Rule]; projectDir: string;
     restrict(writable, r.readonly, r.denied,
              r.writableSelf, r.readonlySelf, r.deniedSelf, fenceNet = true,
              proxyPort = 0, proxySockPath = proxy.sockPath,
-             bridgePort = addr bp)
+             bridgePort = addr bp, includeBaseline = includeBaseline)
     let fencePort = when defined(linux): bp else: proxy.port
     # Point the exec'd command's proxy env at the wall proxy. On linux
     # the fenced side reaches it through the netns bridge's ephemeral
@@ -207,8 +215,9 @@ proc restrict*(rules: openArray[Rule]; projectDir: string;
       "sandwall: host rules (network fence) are not supported in-process " &
       "on Windows; spawn via the sandwall user instead")
 
-proc restrict*(rules: openArray[Rule]; verbose = false) =
+proc restrict*(rules: openArray[Rule]; verbose = false;
+               includeBaseline: bool = true) =
   ## As restrict(rules, projectDir, policyPath) with the current dir
   ## as project root and no policy file (rules are fixed for the run;
   ## a reload copy is written to the run dir when fencing).
-  restrict(rules, getCurrentDir(), "", verbose)
+  restrict(rules, getCurrentDir(), "", verbose, includeBaseline = includeBaseline)

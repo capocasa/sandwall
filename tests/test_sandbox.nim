@@ -512,6 +512,22 @@ suite "sandwall CLI (sandboxed exec)":
         # After endRun() restores the list-deny, default policy denies C:\ again.
         check: swIn(a, rules, r"cmd /c dir /b C:\") != 0
 
+    test "readonly OS system roots skip ACL stamping and stay readable":
+      backendGuard:
+        let a = tempDir("sys-ro")
+        let rules = rulesFile("sys-ro",
+          "allow " & a & "/\n" &
+          "readonly C:\\Windows\n" &
+          "readonly C:\\Program Files\n" &
+          "readonly C:\\Program Files (x86)\n")
+        let (outp, rc) = swInDbg(a, rules, r"cmd /c dir /b C:\Windows\System32\cmd.exe")
+        check: rc == 0
+        check: "cmd.exe" in outp.toLowerAscii
+        for w in aclWrites(outp):
+          let wl = w.toLowerAscii
+          check: not wl.startsWith(r"c:\windows")
+          check: not wl.startsWith(r"c:\program files")
+
   when defined(linux):
     test "host rules fence the network (allowed via proxy, direct blocked)":
       # A loopback HTTP one-shot plus a rules file allowing it: curl
@@ -631,6 +647,18 @@ when defined(posix):
       check "(deny network-outbound (remote unix-socket\n" &
         "  (subpath \"/Users/x/.ssh\")))" in p
 
+    test "includeBaseline = false omits implicit OS baseline paths":
+      let p = seatbelt.buildProfile(["/Users/x/proj"], ["/opt/custom"],
+                                    includeBaseline = false)
+      check "(subpath \"/Users/x/proj\")" in p
+      check "(subpath \"/opt/custom\")" in p
+      check "(subpath \"/usr\")" notin p
+      check "(subpath \"/bin\")" notin p
+      check "(subpath \"/etc\")" notin p
+      check "(subpath \"/dev/null\")" notin p
+      when defined(macosx):
+        check "(subpath \"/Applications\")" notin p
+
 when defined(linux) or defined(macosx):
   import sandwall
   import std/posix
@@ -716,3 +744,22 @@ when defined(linux) or defined(macosx):
             return true
           false
         check: ok
+
+      test "includeBaseline = false enforces strictly caller-supplied paths":
+        let a = tempDir("nobase-a")
+        let deniedEtc = runScenario("nobase-deny-etc") do () -> bool:
+          restrict([a], read = [], includeBaseline = false)
+          try:
+            discard readFile("/etc/hosts")
+            false
+          except CatchableError:
+            true
+        check: deniedEtc
+        let allowedEtc = runScenario("nobase-allow-etc") do () -> bool:
+          restrict([a], read = ["/etc"], includeBaseline = false)
+          try:
+            discard readFile("/etc/hosts")
+            true
+          except CatchableError:
+            false
+        check: allowedEtc

@@ -108,12 +108,13 @@ else:
     else:
       result = ExitCode(1)
 
-template runSandboxed*(writable: openArray[string]; cmd: openArray[string];
-                        read: openArray[string] = [];
-                        denied: openArray[string] = [];
-                        writableSelf: openArray[string] = [];
-                        readSelf: openArray[string] = [];
-                        deniedSelf: openArray[string] = []): ExitCode =
+proc runSandboxed*(writable: openArray[string]; cmd: openArray[string];
+                   read: openArray[string] = [];
+                   denied: openArray[string] = [];
+                   writableSelf: openArray[string] = [];
+                   readSelf: openArray[string] = [];
+                   deniedSelf: openArray[string] = [];
+                   includeBaseline: bool = true): ExitCode =
   ## One-shot helper. Restricts to `writable` (full access) plus `read`
   ## (read+execute only) and runs `cmd`, returning its exit code. The
   ## `*Self` lists are the one-level roots: the path itself plus the
@@ -126,17 +127,18 @@ template runSandboxed*(writable: openArray[string]; cmd: openArray[string];
   ## the writable roots, then `spawnSandboxedAndWait` runs the command
   ## as that user. Windows cannot confine the current process, so the
   ## whole sandbox takes effect at spawn time in the child.
-  block:
-    when defined(windows):
-      restrict(writable, read, denied, writableSelf, readSelf, deniedSelf)
-      spawnSandboxedAndWait(cmd)
-    else:
-      let pid = forkNimbox()
-      if pid == 0:
-        try:
-          restrict(writable, read, denied, writableSelf, readSelf, deniedSelf)
-          exec(cmd)
-        except CatchableError as e:
-          stderr.writeLine("sandwall child: " & e.msg)
-        exitnow(127)   # only reached on setup failure
-      wait(pid)
+  when defined(windows):
+    restrict(writable, read, denied, writableSelf, readSelf, deniedSelf,
+             includeBaseline = includeBaseline)
+    spawnSandboxedAndWait(cmd)
+  else:
+    let pid = forkNimbox()
+    if pid == 0:
+      try:
+        restrict(writable, read, denied, writableSelf, readSelf, deniedSelf,
+                 includeBaseline = includeBaseline)
+        exec(cmd)
+      except CatchableError as e:
+        stderr.writeLine("sandwall child: " & e.msg)
+      exitnow(127)   # only reached on setup failure
+    wait(pid)

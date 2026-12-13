@@ -5,6 +5,16 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+- Add `includeBaseline: bool = true` to `resolve`, `restrict`, `runSandboxed`,
+  `landlock.restrictImpl`, and `seatbelt.buildProfile`/`restrictImpl` so
+  callers that express the OS baseline directly in their own policy rules can
+  disable hidden baseline injection and enforce policies literally.
+- Populate Windows `baselineRead` (`C:\Windows`, `C:\Program Files`,
+  `C:\Program Files (x86)`) and skip per-slot ACL stamping on those
+  TrustedInstaller-owned system trees in `rtoken.restrictImpl`.
+
 ### Fixed
 
 - Windows: when a policy explicitly grants a hardened shared root (`C:\`,

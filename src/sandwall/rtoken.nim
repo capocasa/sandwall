@@ -325,6 +325,31 @@ when defined(windows):
       return true
     false
 
+  proc isSystemReadOnlyPath(path: string): bool =
+    ## True for Windows OS system directories (`C:\Windows`, `C:\Program Files`,
+    ## `C:\Program Files (x86)`) and paths beneath them. They are owned by
+    ## TrustedInstaller / Administrators and already grant `BUILTIN\Users:(RX)`,
+    ## so stamping per-slot RX ACEs would fail with ERROR_ACCESS_DENIED or walk
+    ## 100k+ system files while adding no access `sandwall` does not already have.
+    let norm = path.replace('/', '\\').strip(
+      leading = false, chars = {'\\'}).toLowerAscii
+    if norm.len == 0: return false
+    let roots = [
+      getEnv("SystemRoot", r"C:\Windows"),
+      getEnv("ProgramFiles", r"C:\Program Files"),
+      getEnv("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+      r"C:\Windows",
+      r"C:\Program Files",
+      r"C:\Program Files (x86)"
+    ]
+    for raw in roots:
+      let r = raw.replace('/', '\\').strip(
+        leading = false, chars = {'\\'}).toLowerAscii
+      if r.len == 0: continue
+      if norm == r or norm.startsWith(r & "\\"):
+        return true
+    false
+
   proc addUniquePath(dst: var seq[string]; path: string) =
     let key = path.toLowerAscii
     for existing in dst:
@@ -403,6 +428,10 @@ when defined(windows):
         # while WRITE_RESTRICTED keeps writes blocked.
         liftedCandidates.addUniquePath(n)
         continue
+      if isSystemReadOnlyPath(n):
+        # OS system trees already grant BUILTIN\Users:(RX) and are owned by
+        # TrustedInstaller/Administrators; skip ACL stamping.
+        continue
       readSubtree.add n
       if not isUnderAny(n, writableSubtreeRoots, strict = true):
         planned.plan(n, DWORD(acl.FILE_GENERIC_READ or acl.FILE_GENERIC_EXECUTE),
@@ -442,6 +471,8 @@ when defined(windows):
       if n.len == 0 or n == "\\": continue
       if isHardenedSharedRoot(n):
         liftedCandidates.addUniquePath(n)
+        continue
+      if isSystemReadOnlyPath(n):
         continue
       for c in selfEntries(n, selfSkip):
         let cn = norm(c)
@@ -515,8 +546,16 @@ when defined(windows):
       let dn = norm(d)
       if dn.len == 0 or dn == "\\": continue
       if not dirExists(dn) and not fileExists(dn): continue
-      acl.stampAce(dn, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
-      denyStamped.add dn
+      if isSystemReadOnlyPath(dn) or isHardenedSharedRoot(dn):
+        try:
+          acl.stampAce(dn, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
+          denyStamped.add dn
+        except CatchableError as e:
+          stderr.writeLine("sandwall windows-user: could not deny protected path " &
+            dn & " (elevated privileges required): " & e.msg)
+      else:
+        acl.stampAce(dn, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, DWORD(0))
+        denyStamped.add dn
 
     for d in denied:
       let n = norm(d)
@@ -533,8 +572,16 @@ when defined(windows):
       let inh =
         if dirExists(n): DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
         else: DWORD(0)
-      acl.stampAce(n, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, inh)
-      denyStamped.add n
+      if isSystemReadOnlyPath(n) or isHardenedSharedRoot(n):
+        try:
+          acl.stampAce(n, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, inh)
+          denyStamped.add n
+        except CatchableError as e:
+          stderr.writeLine("sandwall windows-user: could not deny protected path " &
+            n & " (elevated privileges required): " & e.msg)
+      else:
+        acl.stampAce(n, slotSid, acl.denyAccess, acl.FILE_ALL_ACCESS, inh)
+        denyStamped.add n
 
   proc endRun() =
     ## Unwind one run's side effects: close the stdout pipe and remove the
