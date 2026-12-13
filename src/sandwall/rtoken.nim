@@ -220,6 +220,11 @@ when defined(windows):
     if activeJob != 0:
       discard terminateJobObject(activeJob, 1'i32)
 
+  proc clearInterrupt*() {.gcsafe.} =
+    ## Clear any latched pre-spawn interrupt when a caller cancels and
+    ## abandons a run before calling `spawnSandboxed` / `runAsSandboxUser`.
+    interruptPending = false
+
   var breakawayDenied = false
     ## Set when the Job we live in rejects CREATE_BREAKAWAY_FROM_JOB
     ## (ERROR_ACCESS_DENIED, no child created). Every later spawn then
@@ -368,6 +373,15 @@ when defined(windows):
     for p in writableSelf:
       let n = norm(p)
       if n.len == 0 or n == "\\": continue
+      if sharedTemp.len > 0 and cmpIgnoreCase(n, sharedTemp) == 0:
+        # Never walk 28k+ direct entries in shared %LOCALAPPDATA%\Temp per slot:
+        # grant Temp itself non-inheriting full access (4 ms) plus the clean
+        # per-slot Temp subdir that child TEMP/TMP points to.
+        planned.plan(n, acl.FILE_ALL_ACCESS, DWORD(0))
+        planned.plan(slotTemp, acl.FILE_ALL_ACCESS,
+          DWORD(acl.SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+        writableSubtreeRoots.add slotTemp
+        continue
       for c in selfEntries(n, selfSkip):
         let cn = norm(c)
         if cn.len == 0 or cn == "\\": continue
