@@ -679,9 +679,15 @@ when defined(windows):
 
 proc backendSupported*(): bool =
   ## True when the sandbox user, its 32 concurrent slot groups, and stored
-  ## credentials are all in place.
+  ## credentials are all in place (even if a newer setup schema version is
+  ## available, so existing slot-isolated installs keep confining while
+  ## prompting the user to re-run setup).
   when defined(windows):
-    winuser.setupState() == winuser.ssReady
+    try:
+      let (ok, _) = winuser.loadSandwallCred()
+      ok and winuser.sidString().len > 0 and winuser.slotGroupsReady()
+    except CatchableError:
+      false
   else:
     false
 

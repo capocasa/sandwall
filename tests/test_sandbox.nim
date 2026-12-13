@@ -494,6 +494,16 @@ suite "sandwall CLI (sandboxed exec)":
         cleanupLegacySandwallAces([nested])
         check: swIn(other, rules, catCmd(nested / "secret.txt")) != 0
 
+    test "drive root, Users, Public, and ProgramData cannot be listed":
+      backendGuard:
+        let a = tempDir("nolist-a")
+        let rules = rulesFile("nolist-a", "allow " & a & "/\n")
+        check: swIn(a, rules, "cmd /c dir /b " & quoteShell(a)) == 0
+        check: swIn(a, rules, r"cmd /c dir /b C:\") != 0
+        check: swIn(a, rules, r"cmd /c dir /b C:\Users") != 0
+        check: swIn(a, rules, r"cmd /c dir /b C:\Users\Public") != 0
+        check: swIn(a, rules, r"cmd /c dir /b C:\ProgramData") != 0
+
   when defined(linux):
     test "host rules fence the network (allowed via proxy, direct blocked)":
       # A loopback HTTP one-shot plus a rules file allowing it: curl

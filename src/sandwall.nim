@@ -194,9 +194,15 @@ filesystem policy are enforced with no setup step.
           if ast.hint.len > 0: echo "  ", ast.hint
           case setupState()
           of ssReady:
-            echo "slots:      ready (", sandwallSlotCount, " groups)"
+            echo "slots:      ready (", sandwallSlotCount, " groups, setup v",
+                 readSetupVersion(), ")"
           of ssNeedsUpgrade:
-            echo "slots:      missing (existing setup needs upgrade; run 'sandwall setup' again)"
+            if not slotGroupsReady():
+              echo "slots:      missing (existing setup needs upgrade; run 'sandwall setup' again)"
+            else:
+              echo "slots:      ready (", sandwallSlotCount, " groups; setup v",
+                   readSetupVersion(), " -> v", CurrentSetupVersion,
+                   ", run 'sandwall setup' again to upgrade)"
           of ssNotSetUp:
             echo "slots:      not set up (run 'sandwall setup')"
           return 0

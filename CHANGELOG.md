@@ -5,6 +5,18 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Fixed
+
+- Windows: block directory listing on fixed drive roots (`C:\`, etc.),
+  `C:\Users`, `C:\Users\Public`, and `C:\ProgramData` by disabling
+  `INTERACTIVE`, `BATCH`, `SERVICE`, and `Authenticated Users` in
+  `sandwall-relay.exe` and stamping fast non-inheriting
+  `DENY FILE_LIST_DIRECTORY` ACEs for `sandwall` during `setup`.
+- Windows: track elevated setup schema version (`CurrentSetupVersion = 2`
+  in `%ProgramData%\sandwall\setup_version`) so `setupState()` returns
+  `ssNeedsUpgrade` whenever new elevated hardening is available even if
+  all 32 slot groups already exist.
+
 ### Added
 
 - Windows: export `SetupState` (`ssNotSetUp`, `ssNeedsUpgrade`, `ssReady`)

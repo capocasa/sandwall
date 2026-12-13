@@ -93,6 +93,7 @@ when defined(windows):
     FILE_GENERIC_READ*    = 0x00120089'i32
     FILE_GENERIC_EXECUTE* = 0x001200A0'i32
     FILE_ALL_ACCESS*      = 0x001F01FF'i32
+    FILE_LIST_DIRECTORY*  = 0x1'i32
     FILE_TRAVERSE*        = 0x20'i32
     # Write + append + EA/attr write + delete/delete-child + ACL/owner write.
     # Used for temporary DENY ACEs on read-only guards under a writable root.
@@ -383,6 +384,11 @@ when defined(windows):
     ## DACL. No-op (0 writes) when `sid` has no explicit ACE on `path`. Uses
     ## SetFileSecurityW when no removed ACE was inheritable.
     discard removeSidAcesFiltered(path, sid, -1)
+
+  proc removeSidAllowAces*(path: string; sid: PSID) =
+    ## Strip only explicit ACCESS_ALLOWED ACEs for `sid`, leaving any DENY
+    ## ACEs untouched.
+    discard removeSidAcesFiltered(path, sid, 0)
 
   proc removeSidDenyAces*(path: string; sid: PSID) =
     ## Strip only explicit ACCESS_DENIED ACEs for `sid`, leaving any ALLOW

@@ -35,6 +35,10 @@ when defined(windows):
   const
     sandwallUserName* = "sandwall"
     sandwallSlotCount* = 32
+    CurrentSetupVersion* = 2
+      ## Bumped whenever `setup` adds new elevated machine-level hardening so
+      ## existing installs detect `ssNeedsUpgrade` even when all 32 slot groups
+      ## already exist.
     passwordLen = 32
     # URL-safe base64-ish alphabet, 64 chars so password bytes map
     # uniformly (256 = 4 * 64) and nothing needs shell quoting.
@@ -204,6 +208,10 @@ when defined(windows):
   proc getExitCodeProcess(hProcess: Handle;
       lpExitCode: ptr DWORD): WINBOOL {.stdcall, dynlib: "kernel32",
       importc: "GetExitCodeProcess".}
+  proc getLogicalDriveStringsW(bufLen: DWORD; buf: WideCString): DWORD
+      {.stdcall, dynlib: "kernel32", importc: "GetLogicalDriveStringsW".}
+  proc getDriveTypeW(rootPath: WideCString): uint32
+      {.stdcall, dynlib: "kernel32", importc: "GetDriveTypeW".}
 
   proc fail*(what: string) {.noinline.} =
     raise newException(OSError, "sandwall winuser: " & what &
@@ -337,12 +345,24 @@ when defined(windows):
   type
     SetupState* = enum
       ssNotSetUp      ## sandwall user or credentials missing
-      ssNeedsUpgrade  ## sandwall user + creds exist, but 32 slot groups are missing
-      ssReady         ## sandwall user + creds + all 32 slot groups ready
+      ssNeedsUpgrade  ## existing setup missing slot groups or behind CurrentSetupVersion
+      ssReady         ## sandwall user + creds + 32 slot groups + current setup version
 
   proc slotGroupsReady*(): bool =
     ## True when all concurrent sandbox slot groups exist.
     allSlotGroupSidStrings().len == sandwallSlotCount
+
+  proc readSetupVersion*(): int =
+    ## Schema version written by the last elevated `setup` run (0 when absent).
+    let path = credPath() / "setup_version"
+    if not fileExists(path): return 0
+    try: parseInt(readFile(path).strip())
+    except CatchableError: 0
+
+  proc writeSetupVersion() =
+    let dir = credPath()
+    createDir(dir)
+    writeFile(dir / "setup_version", $CurrentSetupVersion & "\n")
 
   proc setupState*(): SetupState =
     ## Inspect Windows sandbox setup state without spawning any process.
@@ -350,7 +370,7 @@ when defined(windows):
       let (ok, _) = loadSandwallCred()
       if not ok or sidString().len == 0:
         return ssNotSetUp
-      if not slotGroupsReady():
+      if not slotGroupsReady() or readSetupVersion() < CurrentSetupVersion:
         return ssNeedsUpgrade
       ssReady
     except CatchableError:
@@ -590,10 +610,11 @@ when defined(windows):
     let sid = userSid(sandwallUserName)
     if sid == nil: return
     defer: dealloc(sid)
-    # 1. Strip any stale sandwall ACE on C:\ (non-inheriting fast write).
+    # 1. Strip any stale sandwall ALLOW ACE on C:\ (keep non-inheriting DENY
+    #    list-directory hardening intact when called standalone).
     try:
       if dirExists(r"C:\"):
-        acl.removeSidAces(r"C:\", sid)
+        acl.removeSidAllowAces(r"C:\", sid)
     except CatchableError: discard
     # 2. Strip any stale sandwall ACE on %APPDATA%\3code\config (API keys).
     let appData = getEnv("APPDATA", "")
@@ -649,6 +670,51 @@ when defined(windows):
       if not dirExists(p) and not fileExists(p): continue
       try: acl.removeSidAces(p, sid)
       except CatchableError: discard
+
+  proc fixedDriveRoots(): seq[string] =
+    ## Return all local fixed drive roots (e.g. `C:\`, `D:\`) via Win32.
+    const DRIVE_FIXED = 3'u32
+    var buf = newWideCString("", 512)
+    let n = int(getLogicalDriveStringsW(DWORD(511), buf))
+    if n <= 0:
+      return @[r"C:\"]
+    var i = 0
+    while i < n and uint16(buf[i]) != 0'u16:
+      var drv = ""
+      while i < n and uint16(buf[i]) != 0'u16:
+        drv.add char(uint16(buf[i]) and 0xFF'u16)
+        inc i
+      inc i
+      if drv.len > 0 and getDriveTypeW(newWideCString(drv)) == DRIVE_FIXED:
+        result.add drv
+    if result.len == 0:
+      result.add r"C:\"
+
+  proc hardenRootListDenies() =
+    ## Stamp non-inheriting DENY FILE_LIST_DIRECTORY ACEs for `sandwall` on
+    ## fixed drive roots, %SystemDrive%\Users, and %ProgramData%. Because
+    ## `sandwall` keeps BUILTIN\Users for read-only access to C:\Windows and
+    ## C:\Program Files, those shared root directories otherwise remain
+    ## listable (e.g. `ls /c/`). Non-inheriting writes use SetFileSecurityW
+    ## (<5 ms each, zero subtree walk) and leave FILE_TRAVERSE intact.
+    let sid = userSid(sandwallUserName)
+    if sid == nil: return
+    defer: dealloc(sid)
+    var targets = fixedDriveRoots()
+    let sysDrive = getEnv("SystemDrive", "C:")
+    if sysDrive.len > 0:
+      targets.add(sysDrive & r"\Users")
+    let progData = getEnv("ProgramData", r"C:\ProgramData")
+    if progData.len > 0:
+      targets.add progData
+    for t in targets:
+      if not dirExists(t): continue
+      try:
+        acl.stampAce(t, sid, acl.denyAccess,
+          DWORD(acl.FILE_LIST_DIRECTORY), DWORD(0))
+      except CatchableError as e:
+        stderr.writeLine("sandwall winuser: root list-deny hardening failed on " &
+          t & ": " & e.msg)
 
   proc setupSandwallUser*(extraCleanupPaths: openArray[string] = @[]): string =
     ## Elevated, idempotent: create the sandwall user (or reset its
@@ -728,6 +794,7 @@ when defined(windows):
     # ACLs deny every other account; grant read+execute (and traverse on
     # the ancestors) once here instead of on every run.
     cleanupLegacySandwallAces(extraCleanupPaths)
+    hardenRootListDenies()
     let self = getAppFilename()
     discard grantExecute(self)
     let selfDir = parentDir(self)
@@ -768,6 +835,7 @@ when defined(windows):
       let legacy = localAppData / "sandwall" / "credentials.dat"
       if fileExists(legacy):
         try: removeFile(legacy) except OSError: discard
+    writeSetupVersion()
 
   proc spawnAsSandwall*(cmd: openArray[string]): Handle =
     ## Log on as the sandwall user and spawn `cmd` via
