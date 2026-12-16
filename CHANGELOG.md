@@ -17,6 +17,9 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Linux: `maskDenied` now unlinks each bind-mask scratch file/dir in temp as
+  soon as the bind is in place (the mount pins the inode), instead of leaving
+  one `sandwall-mask-*` entry in `/tmp` per denied path per sandboxed run.
 - Windows: when a policy explicitly grants a hardened shared root (`C:\`,
   `C:\Users`, `C:\ProgramData`) via `allow` or `readonly`, temporarily lift
   `sandwall`'s non-inheriting `DENY FILE_LIST_DIRECTORY` ACE for the run and

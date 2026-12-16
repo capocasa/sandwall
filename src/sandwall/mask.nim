@@ -130,6 +130,10 @@ when defined(linux):
         if mount(empty.cstring, d.cstring, nil, MS_BIND_C, nil) != 0:
           raise newException(OSError,
             "sandwall: bind-mask " & d & " failed (errno " & $errno & ")")
+        # The mount pins the inode; the scratch path itself disappears,
+        # so /tmp does not accumulate one entry per sandboxed run.
+        try: removeDir(empty)
+        except CatchableError: discard
       else:
         let empty = getTempDir() / ("sandwall-mask-file-" & $getpid() & "-" &
                                     $hash(d))
@@ -150,3 +154,5 @@ when defined(linux):
           if mount(empty.cstring, d.cstring, nil, MS_BIND_C, nil) != 0:
             raise newException(OSError,
               "sandwall: bind-mask " & d & " failed (errno " & $errno & ")")
+          try: removeFile(empty)
+          except CatchableError: discard
