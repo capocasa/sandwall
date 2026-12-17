@@ -14,6 +14,19 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 - Populate Windows `baselineRead` (`C:\Windows`, `C:\Program Files`,
   `C:\Program Files (x86)`) and skip per-slot ACL stamping on those
   TrustedInstaller-owned system trees in `rtoken.restrictImpl`.
+- Dynamic directory tokens in path targets: `$tmp`, `$usertmp`, `$config`,
+  `$data`, `$cache`, `$state`, `$bin`, and `$repo` (bare or with a subpath,
+  e.g. `$cache/pip`, `$repo/build`), resolved per OS when the policy is
+  parsed (`resolveDynamicDir`, `expandDynamicPath`, `splitDynamicTarget`,
+  `findGitRepoRoot`). An unresolvable token (`$unknown`, or `$repo` outside
+  a git repository) drops its rule. `appendRule` keeps the token spelling;
+  `replaceAccess` dedupes a token against its resolved path and keeps
+  different unresolved tokens apart. `$tmp` is the platform temp directory
+  (`getTempDir`: `$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) and
+  `$usertmp` the user's own (`getUserTempDir`: `$TMPDIR`, else
+  `/tmp/user/<uid>` when it is a real directory owned by the user, else
+  `/tmp` on Linux; `/var/folders/...` on macOS; `%LOCALAPPDATA%\Temp` on
+  Windows), falling back to `$tmp`.
 
 ### Fixed
 

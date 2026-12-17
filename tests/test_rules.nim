@@ -2,6 +2,8 @@
 ## checkPath, resolve, render. Pure logic, no sandboxing involved.
 
 import std/[os, strutils, unittest]
+when not defined(windows):
+  import std/posix
 import sandwall/rules
 
 const proj = when defined(windows): r"C:\work\proj" else: "/work/proj"
@@ -606,3 +608,250 @@ allow *
       check isFilesystemRoot("//host/share")
       check not isFilesystemRoot(r"C:\Users")
       check not isFilesystemRoot(r"\\host\share\sub")
+
+# ------------------------------------------------------- dynamic directories
+
+proc withEnvVars(keys: openArray[string]; values: openArray[string];
+                 body: proc()) =
+  ## Run `body` with `keys` set to `values` (an empty value unsets), then
+  ## put every one of them back the way it was.
+  var saved: seq[string]
+  for k in keys: saved.add getEnv(k)
+  try:
+    for i, k in keys:
+      if values[i].len > 0: putEnv(k, values[i])
+      else: delEnv(k)
+    body()
+  finally:
+    for i, k in keys:
+      if saved[i].len > 0: putEnv(k, saved[i])
+      else: delEnv(k)
+
+suite "dynamic directory tokens ($var)":
+  let home = getHomeDir().normalizedPath
+  let xdgKeys = @["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                  "XDG_STATE_HOME"]
+  const noXdg = @["", "", "", ""]
+
+  test "known tokens are paths, never hosts":
+    check DynamicVars == @["tmp", "usertmp", "config", "data", "cache",
+                           "state", "bin", "repo"]
+    for t in ["$tmp", "$usertmp", "$config", "$data", "$cache", "$state",
+              "$bin", "$repo", "$cache/pip", "$repo/build", "$config\\git",
+              "$unknown", "$", "$TMP", "$tmpdir"]:
+      check classifyTarget(t) == rkPath
+
+  test "split gives the token name and the subpath":
+    check splitDynamicTarget("$cache") == (isDyn: true, name: "cache", tail: "")
+    check splitDynamicTarget("$cache/pip") ==
+      (isDyn: true, name: "cache", tail: "pip")
+    check splitDynamicTarget("$config\\git") ==
+      (isDyn: true, name: "config", tail: "git")
+    check splitDynamicTarget("$tmpdir") ==
+      (isDyn: true, name: "tmpdir", tail: "")
+    check splitDynamicTarget("$") == (isDyn: true, name: "", tail: "")
+    check splitDynamicTarget("./x") == (isDyn: false, name: "", tail: "")
+
+  test "$tmp and $usertmp resolve to the OS temp dirs":
+    check resolveDynamicDir("tmp", proj) == getTempDir().normalizedPath
+    check resolveDynamicDir("usertmp", proj) == getUserTempDir().normalizedPath
+    when not defined(windows):
+      withEnvVars(["TMPDIR"], ["/tmp/custom-tmpdir"], proc() =
+        check resolveDynamicDir("tmp", proj) == "/tmp/custom-tmpdir"
+        check getUserTempDir() == "/tmp/custom-tmpdir")
+    when defined(windows):
+      let localAppData = getEnv("LOCALAPPDATA")
+      withEnvVars(["LOCALAPPDATA"], [""], proc() =
+        check getUserTempDir() == getTempDir().normalizedPath)
+      if localAppData.len > 0:
+        check getUserTempDir() == (localAppData / "Temp").normalizedPath
+    elif defined(macosx):
+      check getUserTempDir() == getTempDir().normalizedPath
+    else:
+      # Linux: $TMPDIR, else /tmp/user/<uid> when that is a real directory
+      # owned by the user, else /tmp.
+      withEnvVars(["TMPDIR"], [""], proc() =
+        let perUser = "/tmp/user" / $getuid()
+        let want =
+          if isOwnedRealDir(perUser, getuid().int): perUser
+          else: getTempDir().normalizedPath
+        check getUserTempDir() == want)
+  when not defined(windows) and not defined(macosx):
+    # `getTempDir()` on macOS is `/var/folders/...` and `/var` is a
+    # symlink to `/private/var`, so every path there has a symlinked
+    # component; `getUserTempDir` never reaches this check on macOS.
+    test "isOwnedRealDir rejects symlinks, non-dirs, other owners":
+      let base = getTempDir() / ("sandwall-owned-" & $getCurrentProcessId())
+      createDir(base)
+      defer: removeDir(base)
+      let mine = base / "mine"
+      createDir(mine)
+      check isOwnedRealDir(mine, getuid().int)
+      writeFile(base / "file.txt", "x")
+      check not isOwnedRealDir(base / "file.txt", getuid().int)
+      check not isOwnedRealDir(mine, getuid().int + 1)
+      createSymlink(mine, base / "link")
+      check not isOwnedRealDir(base / "link", getuid().int)
+      check not isOwnedRealDir(base / "missing", getuid().int)
+      check not isOwnedRealDir("relative/x", getuid().int)
+
+  test "$bin is ~/.local/bin everywhere":
+    check resolveDynamicDir("bin", proj) == home / ".local" / "bin"
+
+  test "per-user dirs follow the OS defaults":
+    withEnvVars(xdgKeys, noXdg, proc() =
+      when defined(windows):
+        let appData = getEnv("APPDATA")
+        let localAppData = getEnv("LOCALAPPDATA")
+        if appData.len > 0:
+          check resolveDynamicDir("config", proj) == appData.normalizedPath
+        else:
+          check resolveDynamicDir("config", proj) ==
+            home / "AppData" / "Roaming"
+        if localAppData.len > 0:
+          check resolveDynamicDir("data", proj) == localAppData.normalizedPath
+          check resolveDynamicDir("state", proj) == localAppData.normalizedPath
+          check resolveDynamicDir("cache", proj) == localAppData / "Cache"
+        else:
+          check resolveDynamicDir("data", proj) ==
+            home / "AppData" / "Local"
+          check resolveDynamicDir("state", proj) ==
+            home / "AppData" / "Local"
+          check resolveDynamicDir("cache", proj) ==
+            home / "AppData" / "Local" / "Cache"
+      elif defined(macosx):
+        const support = "Library/Application Support"
+        check resolveDynamicDir("config", proj) == home / support
+        check resolveDynamicDir("data", proj) == home / support
+        check resolveDynamicDir("state", proj) == home / support
+        check resolveDynamicDir("cache", proj) == home / "Library" / "Caches"
+      else:
+        check resolveDynamicDir("config", proj) == home / ".config"
+        check resolveDynamicDir("data", proj) == home / ".local" / "share"
+        check resolveDynamicDir("state", proj) == home / ".local" / "state"
+        check resolveDynamicDir("cache", proj) == home / ".cache")
+
+  test "XDG overrides win over the platform defaults":
+    withEnvVars(xdgKeys,
+                @["/xdg/config", "/xdg/data", "/xdg/cache", "/xdg/state"],
+                proc() =
+      check resolveDynamicDir("config", proj) == (when defined(windows):
+        r"\xdg\config" else: "/xdg/config")
+      check resolveDynamicDir("data", proj) == (when defined(windows):
+        r"\xdg\data" else: "/xdg/data")
+      check resolveDynamicDir("cache", proj) == (when defined(windows):
+        r"\xdg\cache" else: "/xdg/cache")
+      check resolveDynamicDir("state", proj) == (when defined(windows):
+        r"\xdg\state" else: "/xdg/state"))
+
+  test "unknown names and $repo outside git resolve to nothing":
+    check resolveDynamicDir("nope", proj) == ""
+    check resolveDynamicDir("", proj) == ""
+    check resolveDynamicDir("tmpdir", proj) == ""
+    var (ok, path) = expandDynamicPath("$nope", proj)
+    check not ok and path == ""
+    (ok, path) = expandDynamicPath("./x", proj)
+    check ok and path == "./x"
+
+  test "expandDynamicPath joins subpaths onto the base":
+    let cacheDir = resolveDynamicDir("cache", proj)
+    var (ok, path) = expandDynamicPath("$cache", proj)
+    check ok and path == cacheDir
+    (ok, path) = expandDynamicPath("$cache/pip/http", proj)
+    check ok and path == cacheDir / "pip" / "http"
+    (ok, path) = expandDynamicPath("$cache\\pip", proj)
+    check ok and path == cacheDir / "pip"
+
+  test "$repo finds the nearest .git ancestor":
+    let base = getTempDir() / ("sandwall-dynrepo-" & $getCurrentProcessId())
+    removeDir(base)
+    createDir(base / "repo" / ".git")
+    createDir(base / "repo" / "a" / "b" / "c")
+    check findGitRepoRoot(base / "repo") == (base / "repo").normalizedPath
+    check findGitRepoRoot(base / "repo" / "a" / "b" / "c") ==
+      (base / "repo").normalizedPath
+    check resolveDynamicDir("repo", base / "repo" / "a") ==
+      (base / "repo").normalizedPath
+    var (ok, path) = expandDynamicPath("$repo/build", base / "repo" / "a")
+    check ok and path == (base / "repo" / "build").normalizedPath
+    # a worktree/submodule has a `.git` FILE instead of a directory
+    createDir(base / "wt")
+    writeFile(base / "wt" / ".git", "gitdir: /somewhere/else\n")
+    check findGitRepoRoot(base / "wt") == (base / "wt").normalizedPath
+    removeDir(base)
+
+  test "$repo outside any git repo drops the rule":
+    let base = getTempDir() / ("sandwall-dynnogit-" & $getCurrentProcessId())
+    removeDir(base)
+    createDir(base / "sub")
+    if findGitRepoRoot(base) == "":
+      check resolveDynamicDir("repo", base / "sub") == ""
+      let pol = parsePolicy("allow $repo\nallow ./\n", base / "sub")
+      check pol.len == 1
+      check pol[0].path == (base / "sub").normalizedPath
+      # fail-closed: never a grant on the filesystem root or the cwd
+      check pol.checkPath("/") == akDeny
+      var (ok, path) = expandDynamicPath("$repo", base / "sub")
+      check not ok and path == ""
+    removeDir(base)
+
+  test "parsePolicy resolves tokens and keeps the depth":
+    let cacheDir = (when defined(windows):
+        getEnv("LOCALAPPDATA", home / "AppData" / "Local") / "Cache"
+      elif defined(macosx): home / "Library" / "Caches"
+      else: home / ".cache")
+    let pol = parsePolicy("allow $cache\nallow $cache/\ndeny $cache/pip/\n", proj)
+    check pol.len == 3
+    check pol[0].kind == rkPath and pol[0].path == cacheDir.normalizedPath
+    check pol[0].selfOnly
+    check not pol[1].selfOnly
+    check pol[2].path == (cacheDir / "pip").normalizedPath
+    check not pol[2].selfOnly
+    # both separators spell the same subpath
+    let sep = parsePolicy("allow $cache\\pip\n", proj)
+    check sep.len == 1
+    check sep[0].path == (cacheDir / "pip").normalizedPath
+
+  test "bad tokens are skipped, never turned into root rules":
+    for t in ["$tmpdir", "$cache2", "$", "$unknown", "$TMP", "$repo"]:
+      let pol = parsePolicy("allow " & t & "\n", proj)
+      check pol.len == 0
+    check parsePolicy("allow $cache/\nallow $tmpdir\n", proj).len == 1
+
+  test "checkPath and resolve narrow a token rule":
+    let cacheDir = resolveDynamicDir("cache", proj)
+    let pol = parsePolicy("allow $cache/\ndeny $cache/secret/\n", proj)
+    check pol.checkPath(cacheDir / "pip" / "http") == akWritable
+    check pol.checkPath(cacheDir / "secret" / "key") == akDeny
+    let r = pol.resolve()
+    check cacheDir in r.writable
+    check (cacheDir / "secret") in r.denied
+
+  test "replaceAccess matches a token against its resolved path":
+    let cacheDir = resolveDynamicDir("cache", proj)
+    let text = "allow " & cacheDir & "/\nreadonly ./x\n"
+    check replaceAccess(text, "$cache/", "deny", proj) ==
+      "readonly ./x\ndeny $cache/\n"
+    check replaceAccess("deny $cache/\n", cacheDir & "/", "allow", proj) ==
+      "allow " & cacheDir & "/\n"
+    # depth stays part of the identity
+    check replaceAccess("allow $cache\n", "$cache/", "deny", proj) ==
+      "allow $cache\ndeny $cache/\n"
+
+  test "unresolved tokens do not strip each other":
+    let text = "allow $unknown1\nreadonly $unknown2/\n"
+    let res = replaceAccess(text, "$unknown3", "deny", proj)
+    check res == "allow $unknown1\nreadonly $unknown2/\ndeny $unknown3\n"
+    check replaceAccess(text, "$unknown1", "deny", proj) ==
+      "readonly $unknown2/\ndeny $unknown1\n"
+
+  test "appendRule keeps the $var spelling":
+    let f = getTempDir() / "sandwall-test-dynvar"
+    removeFile(f)
+    writeFile(f, "")
+    check appendRule(f, "$cache/pip", akWritable, proj)
+    check readFile(f) == "allow $cache/pip\n"
+    # flipping a token rule keeps the token, not the resolved path
+    check appendRule(f, "$cache/pip", akDeny, proj)
+    check readFile(f) == "deny $cache/pip\n"
+    removeFile(f)

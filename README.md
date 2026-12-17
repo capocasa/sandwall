@@ -144,6 +144,8 @@ deny ./secrets      deny ./secrets itself; its subdirectories are untouched
 allow api.example.com   host rule (fenced through the wall proxy)
 allow 10.0.0.1:8080 host with port (bare host = all ports)
 allow *             no network restrictions
+allow $cache/pip    the user cache dir (per OS), with a subpath
+allow $repo/        the git repo root above the project dir
 ```
 
 The trailing separator is the depth: `allow /tmp/` is the subtree, `allow
@@ -158,14 +160,34 @@ no one-level spelling.
 
 The target's first character classifies it: `/`, `*:\` (Windows all-drives
 root), `\\` (Windows UNC share), or `C:` absolute path, `~` home path (`~/`
-or `~\`), `.` project-relative path (`./` or `.\`), alnum host (hostname,
-IPv4, IPv6, optional `:port`). On Windows, POSIX/Git-Bash spellings (`/`,
-`./`, `~/`, `/c/...`) are accepted on input, path matching and rule
+or `~\`), `.` project-relative path (`./` or `.\`), `$` dynamic directory
+token, alnum host (hostname, IPv4, IPv6, optional `:port`). On Windows,
+POSIX/Git-Bash spellings (`/`, `./`, `~/`, `/c/...`) are accepted on input,
+path matching and rule
 deduplication are case-insensitive, and rendered/appended paths use native
 Windows separators (`*:\`, `.\`, `~\`, `C:\...`). Later rules supersede
 earlier ones for the targets they name; anything unmentioned is denied. `#`
 comments and blank lines are ignored. A line starting with no access word is
 treated as a host rule, so hostnames like `deny.corp.internal` still parse.
+
+A `$` target is a dynamic directory token, resolved per OS when the policy
+is parsed. `$tmp` is the temp dir the platform hands out (`$TMPDIR`, else
+`/tmp` on POSIX; `%TEMP%` on Windows), `$usertmp` the user's own temp
+dir, which is the same unless the OS keeps a private area per user
+(`getUserTempDir`: `$TMPDIR` or `/tmp/user/<uid>` when that is a real
+directory owned by the user on Linux, `/var/folders/...` on macOS,
+`%LOCALAPPDATA%\Temp` on Windows), `$config` /
+`$data` / `$cache` / `$state` the user
+directories (`$XDG_*` overrides, otherwise `~/.config`, `~/.local/share`,
+`~/.cache`, `~/.local/state`; macOS `~/Library/Application Support` and
+`~/Library/Caches`; Windows `%APPDATA%`, `%LOCALAPPDATA%`,
+`%LOCALAPPDATA%\Cache`), `$bin` is `~/.local/bin`, and `$repo` is the nearest
+`.git` ancestor of `projectDir` (a directory, or a file for a worktree or
+submodule). Bare or with a subpath (`$cache/pip`, `$repo/build`), the token
+keeps the usual depth rules. A token that cannot resolve - an unknown name,
+or `$repo` outside a git repository - drops its rule. `appendRule` keeps the
+token spelling in the file; `replaceAccess` matches a token against its
+resolved path, so a token rule and its literal spelling are one rule.
 
 Host rules fence networking per the previous section: the first host
 rule turns egress loopback-only, and the wall proxy enforces the
