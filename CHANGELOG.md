@@ -14,7 +14,7 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 - Populate Windows `baselineRead` (`C:\Windows`, `C:\Program Files`,
   `C:\Program Files (x86)`) and skip per-slot ACL stamping on those
   TrustedInstaller-owned system trees in `rtoken.restrictImpl`.
-- Dynamic directory tokens in path targets: `$tmp`, `$usertmp`, `$config`,
+- Dynamic directory tokens in path targets: `$tmp`, `$systmp`, `$config`,
   `$data`, `$cache`, `$state`, `$bin`, and `$repo` (bare or with a subpath,
   e.g. `$cache/pip`, `$repo/build`), resolved per OS when the policy is
   parsed (`resolveDynamicDir`, `expandDynamicPath`, `splitDynamicTarget`,

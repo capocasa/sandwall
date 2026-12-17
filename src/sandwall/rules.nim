@@ -54,7 +54,7 @@
 ##   .            path relative to the project dir (`./foo` or `.\foo`);
 ##                a bare access word with no target means the project dir
 ##                itself (one level, like `.`)
-##   $            dynamic directory token: `$tmp`, `$usertmp`, `$config`,
+##   $            dynamic directory token: `$tmp`, `$systmp`, `$config`,
 ##                `$data`, `$cache`, `$state`, `$bin`, `$repo`, bare or
 ##                with a subpath (`$cache/pip`, `$repo/build`); resolved
 ##                per OS when the policy is parsed (see
@@ -70,9 +70,8 @@
 ## network restrictions".
 ##
 ## A `$var` target is resolved to an absolute path at parse time, so
-## internal rule storage never carries the token: `$tmp` is the global temp
-## directory (`/tmp`, `%SystemRoot%\Temp`), `$usertmp` the environment's
-## own (`$TMPDIR`, macOS `/var/folders/...`, `%TEMP%`),
+## internal rule storage never carries the token: `$tmp` is the OS temp
+## directory, `$systmp` the global one (`/tmp`, `%SystemRoot%\Temp`),
 ## `$config`/`$data`/`$cache`/`$state` the per-OS user directories,
 ## `$bin` the user executable directory, and `$repo` the nearest `.git`
 ## ancestor of `projectDir`. A token that does not resolve drops the
@@ -244,7 +243,7 @@ proc classifyTarget*(rest: string): RuleKind =
 
 # ---------------------------------------------------------------- dynamic dirs
 
-const DynamicVars* = ["tmp", "usertmp", "config", "data", "cache",
+const DynamicVars* = ["tmp", "systmp", "config", "data", "cache",
                       "state", "bin", "repo"]
   ## The dynamic directory tokens (`$name`), in documentation order.
 
@@ -317,12 +316,6 @@ proc resolveDynamicDir*(name, projectDir: string): string =
   ## is the whole `%LOCALAPPDATA%` on Windows).
   case name
   of "tmp":
-    when defined(windows):
-      let root = getEnv("SystemRoot", r"C:\Windows")
-      result = stripTrailSep(root) / "Temp"
-    else:
-      result = "/tmp"
-  of "usertmp":
     when defined(android):
       # Nim before 2.4 did not honor TMPDIR in getTempDir on Android.
       result = envDir("TMPDIR")
@@ -330,6 +323,12 @@ proc resolveDynamicDir*(name, projectDir: string): string =
       result = ""
     if result.len == 0:
       result = stripTrailSep(getTempDir())
+  of "systmp":
+    when defined(windows):
+      let root = getEnv("SystemRoot", r"C:\Windows")
+      result = stripTrailSep(root) / "Temp"
+    else:
+      result = "/tmp"
   of "config":
     result = envDir("XDG_CONFIG_HOME")
     if result.len == 0:
