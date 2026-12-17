@@ -73,8 +73,9 @@
 ## internal rule storage never carries the token: `$tmp` is the temp
 ## directory the platform hands out (`getTempDir`: `$TMPDIR` on POSIX,
 ## `%TEMP%` on Windows), `$usertmp` the user's own temp directory
-## (`$XDG_RUNTIME_DIR`, `%LOCALAPPDATA%\Temp`, macOS `/var/folders/...`),
-## `$config`/`$data`/`$cache`/`$state` the per-OS user directories,
+## (`getUserTempDir`: `/tmp/user/<uid>` on Linux, `%LOCALAPPDATA%\Temp` on
+## Windows, `/var/folders/...` on macOS), `$config`/`$data`/`$cache`/`$state`
+## the per-OS user directories,
 ## `$bin` the user executable directory, and `$repo` the nearest `.git`
 ## ancestor of `projectDir`. A token that does not resolve drops the
 ## rule.
@@ -308,6 +309,62 @@ proc findGitRepoRoot*(startDir: string): string =
     d = head
   ""
 
+when not defined(windows):
+  import std/posix
+
+proc isOwnedRealDir*(path: string; uid: int): bool =
+  ## True when `path` is a directory owned by `uid` with no symlink in
+  ## it: every component from the root down must be a real directory, so
+  ## a symlinked `/tmp` or `/tmp/user` cannot pass off someone else's
+  ## directory as the user's own. Always false on Windows.
+  when defined(windows):
+    discard
+  else:
+    var p = path.strip(leading = false, trailing = true, chars = {'/'})
+    if p.len == 0 or p[0] != '/': return false
+    var leaf = true
+    var st: Stat
+    while true:
+      if lstat(p.cstring, st) != 0: return false
+      if not S_ISDIR(st.st_mode): return false
+      if leaf:
+        if st.st_uid.int != uid: return false
+        leaf = false
+      if p == "/": break
+      let parent = parentDir(p)
+      if parent == p: break
+      p = parent
+    true
+
+proc getUserTempDir*(): string =
+  ## The user's own temp directory: the private scratch area the OS gives
+  ## each user, falling back to the platform temp dir (`getTempDir`).
+  ## Self-contained (std/os and, on POSIX, std/posix only) so it can move
+  ## to a shared utility package as is.
+  ##
+  ## * Windows: `%LOCALAPPDATA%\Temp`;
+  ## * macOS: `getTempDir()`, which is already the per-user
+  ##   `/var/folders/...`;
+  ## * Linux and other POSIX: `$TMPDIR` when set, else `/tmp/user/<uid>`
+  ##   when that is a real directory owned by `<uid>` (no symlink in the
+  ##   path), else `/tmp` (`getTempDir()`).
+  ##
+  ## A candidate that is unset, missing, or not a directory falls back to
+  ## `getTempDir()`.
+  when defined(windows):
+    result = envDir("LOCALAPPDATA")
+    if result.len > 0: result = result / "Temp"
+    if result.len > 0 and not dirExists(result): result = ""
+  elif defined(macosx):
+    result = ""
+  else:
+    result = ""
+    if envDir("TMPDIR").len == 0:
+      let cand = "/tmp/user" / $getuid()
+      if isOwnedRealDir(cand, getuid().int): result = cand
+  if result.len == 0:
+    result = stripTrailSep(getTempDir())
+
 proc resolveDynamicDir*(name, projectDir: string): string =
   ## The absolute cleaned directory a dynamic token names, or "" when
   ## the name is unknown or the token cannot resolve (`$repo` outside a
@@ -326,22 +383,7 @@ proc resolveDynamicDir*(name, projectDir: string): string =
     if result.len == 0:
       result = stripTrailSep(getTempDir())
   of "usertmp":
-    ## The per-user temp dir where the OS has one that is not already
-    ## `getTempDir()`: the user's runtime dir on Linux (per-user, mode
-    ## 0700, tmpfs), `%LOCALAPPDATA%\Temp` on Windows. macOS's
-    ## `getTempDir()` is already the per-user `/var/folders/...`. Falls
-    ## back to `getTempDir()` when the OS has none, or the candidate is
-    ## not a directory.
-    when defined(windows):
-      result = envDir("LOCALAPPDATA")
-      if result.len > 0: result = result / "Temp"
-    elif not defined(macosx) and not defined(android):
-      result = envDir("XDG_RUNTIME_DIR")
-    else:
-      result = ""
-    if result.len > 0 and not dirExists(result): result = ""
-    if result.len == 0:
-      result = stripTrailSep(getTempDir())
+    result = getUserTempDir()
   of "config":
     result = envDir("XDG_CONFIG_HOME")
     if result.len == 0:
