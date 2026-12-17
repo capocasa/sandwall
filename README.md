@@ -171,9 +171,11 @@ comments and blank lines are ignored. A line starting with no access word is
 treated as a host rule, so hostnames like `deny.corp.internal` still parse.
 
 A `$` target is a dynamic directory token, resolved per OS when the policy
-is parsed. `$tmp` is the global temp dir (`/tmp`, `%SystemRoot%\Temp`),
-`$usertmp` the environment's own (`$TMPDIR`, macOS `/var/folders/...`,
-`%TEMP%`), `$config` / `$data` / `$cache` / `$state` the user
+is parsed. `$tmp` is the temp dir the platform hands out (`$TMPDIR`, else
+`/tmp` on POSIX; `%TEMP%` on Windows), `$usertmp` the user's own temp dir
+(`$XDG_RUNTIME_DIR` on Linux, `/var/folders/...` on macOS,
+`%LOCALAPPDATA%\Temp` on Windows, falling back to `$tmp`), `$config` /
+`$data` / `$cache` / `$state` the user
 directories (`$XDG_*` overrides, otherwise `~/.config`, `~/.local/share`,
 `~/.cache`, `~/.local/state`; macOS `~/Library/Application Support` and
 `~/Library/Caches`; Windows `%APPDATA%`, `%LOCALAPPDATA%`,

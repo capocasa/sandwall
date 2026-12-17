@@ -651,15 +651,30 @@ suite "dynamic directory tokens ($var)":
     check splitDynamicTarget("./x") == (isDyn: false, name: "", tail: "")
 
   test "$tmp and $usertmp resolve to the OS temp dirs":
-    when defined(windows):
-      check resolveDynamicDir("tmp", proj) ==
-        (getEnv("SystemRoot", r"C:\Windows") / "Temp").normalizedPath
-    else:
-      check resolveDynamicDir("tmp", proj) == "/tmp"
-    check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath
+    check resolveDynamicDir("tmp", proj) == getTempDir().normalizedPath
     when not defined(windows):
       withEnvVars(["TMPDIR"], ["/tmp/custom-tmpdir"], proc() =
-        check resolveDynamicDir("usertmp", proj) == "/tmp/custom-tmpdir")
+        check resolveDynamicDir("tmp", proj) == "/tmp/custom-tmpdir")
+    when defined(windows):
+      let localAppData = getEnv("LOCALAPPDATA")
+      withEnvVars(["LOCALAPPDATA"], [""], proc() =
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
+      if localAppData.len > 0:
+        check resolveDynamicDir("usertmp", proj) ==
+          (localAppData / "Temp").normalizedPath
+    elif defined(macosx):
+      check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath
+    else:
+      # Linux: the user's runtime dir when it exists, else getTempDir().
+      let rt = getTempDir() / ("sandwall-rt-" & $getCurrentProcessId())
+      createDir(rt)
+      defer: removeDir(rt)
+      withEnvVars(["XDG_RUNTIME_DIR"], [rt], proc() =
+        check resolveDynamicDir("usertmp", proj) == rt.normalizedPath)
+      withEnvVars(["XDG_RUNTIME_DIR"], [proj / "missing"], proc() =
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
+      withEnvVars(["XDG_RUNTIME_DIR"], [""], proc() =
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
 
   test "$bin is ~/.local/bin everywhere":
     check resolveDynamicDir("bin", proj) == home / ".local" / "bin"
