@@ -54,6 +54,12 @@
 ##   .            path relative to the project dir (`./foo` or `.\foo`);
 ##                a bare access word with no target means the project dir
 ##                itself (one level, like `.`)
+##   $            dynamic directory token: `$tmp`, `$systmp`, `$config`,
+##                `$data`, `$cache`, `$state`, `$bin`, `$repo`, bare or
+##                with a subpath (`$cache/pip`, `$repo/build`); resolved
+##                per OS when the policy is parsed (see
+##                `resolveDynamicDir`) and skipped when unresolvable
+##                (unknown name, or `$repo` outside a git repository)
 ##   (else)       host rule: hostname, IPv4, or IPv6 address, with an
 ##                optional :port suffix (host:443, [::1]:8080). No port
 ##                means all ports (stored as port 0). A bare word is a
@@ -62,6 +68,14 @@
 ##
 ## `allow *` is special: a host rule matching all networks, i.e. "no
 ## network restrictions".
+##
+## A `$var` target is resolved to an absolute path at parse time, so
+## internal rule storage never carries the token: `$tmp` is the OS temp
+## directory, `$systmp` the global one (`/tmp`, `%SystemRoot%\Temp`),
+## `$config`/`$data`/`$cache`/`$state` the per-OS user directories,
+## `$bin` the user executable directory, and `$repo` the nearest `.git`
+## ancestor of `projectDir`. A token that does not resolve drops the
+## rule.
 ##
 ## Display and append contract path targets back to the policy-file form:
 ## under the project dir as `./name` (`.\name` on Windows), under home as
@@ -218,13 +232,180 @@ proc classifyTarget*(rest: string): RuleKind =
   ## Path or host, per the first-character convention in the module
   ## docs: `./foo` is a path, a bare `foo` is a host. Targets that
   ## fail host validation are dropped by parseHost, never re-read as
-  ## paths.
+  ## paths. A `$var` target is always a path, known token or not, so it
+  ## never reaches parseHost.
   let t = rest.strip()
   if t.len == 0: return rkPath
   let c = t[0]
-  if c in {'/', '\\', '~', '.'}: rkPath
+  if c in {'/', '\\', '~', '.', '$'}: rkPath
   elif isAbsTarget(t): rkPath
   else: rkHost
+
+# ---------------------------------------------------------------- dynamic dirs
+
+const DynamicVars* = ["tmp", "systmp", "config", "data", "cache",
+                      "state", "bin", "repo"]
+  ## The dynamic directory tokens (`$name`), in documentation order.
+
+func stripTrailSep(p: string): string =
+  ## A directory path without its trailing separator, except for a
+  ## filesystem root (`/`, `C:\`): `getHomeDir` and friends end in one,
+  ## and joining a subpath onto it would otherwise leave a doubled
+  ## separator in the rule path.
+  result = p
+  while result.len > 1 and result[^1] == DirSep:
+    when defined(windows):
+      if result.len == 3 and result[1] == ':': break
+    result.setLen(result.len - 1)
+
+func cleanDir(p: string): string =
+  ## A resolved directory in cleaned absolute form: MSYS spellings and
+  ## drive letters normalized on Windows, no trailing separator (except
+  ## for a filesystem root).
+  if p.len == 0: return ""
+  when defined(windows):
+    result = msysDrivePath(p).normalizedPath
+    if result.len >= 2 and result[0] in {'a'..'z'} and result[1] == ':':
+      result[0] = result[0].toUpperAscii
+  else:
+    result = p.normalizedPath
+  if result.len > 1: result = stripTrailSep(result)
+
+func homeBase(): string =
+  ## Home dir without its trailing separator (empty when unresolvable).
+  let h = getHomeDir()
+  if h.len == 0: return ""
+  stripTrailSep(h)
+
+func envDir(name: string): string =
+  ## An environment override directory (XDG_*), cleaned, or "" when
+  ## unset or empty.
+  let v = getEnv(name)
+  if v.len == 0: return ""
+  stripTrailSep(v)
+
+proc findGitRepoRoot*(startDir: string): string =
+  ## The nearest ancestor of `startDir` (itself included) holding a
+  ## `.git` entry, as an absolute cleaned path. Both a `.git` directory
+  ## (ordinary repository) and a `.git` file (worktree, submodule) count.
+  ## Empty when no ancestor has one, or when `startDir` is empty.
+  if startDir.len == 0: return ""
+  var d = startDir
+  when defined(windows):
+    d = msysDrivePath(d)
+  try:
+    d = absolutePath(d).normalizedPath
+  except CatchableError:
+    return ""
+  while d.len > 0:
+    let gitPath = d / ".git"
+    if dirExists(gitPath) or fileExists(gitPath):
+      return d
+    let (head, tail) = splitPath(d)
+    if tail.len == 0 or head.len == 0 or head == d: break
+    d = head
+  ""
+
+proc resolveDynamicDir*(name, projectDir: string): string =
+  ## The absolute cleaned directory a dynamic token names, or "" when
+  ## the name is unknown or the token cannot resolve (`$repo` outside a
+  ## git repository). XDG environment overrides win where the spec has
+  ## one; the platform defaults are spelled out per OS because the
+  ## stdlib getters disagree with the desktop convention on macOS and
+  ## Windows (`getConfigDir` reports `~/.config` on macOS, `getCacheDir`
+  ## is the whole `%LOCALAPPDATA%` on Windows).
+  case name
+  of "tmp":
+    when defined(android):
+      # Nim before 2.4 did not honor TMPDIR in getTempDir on Android.
+      result = envDir("TMPDIR")
+    else:
+      result = ""
+    if result.len == 0:
+      result = stripTrailSep(getTempDir())
+  of "systmp":
+    when defined(windows):
+      let root = getEnv("SystemRoot", r"C:\Windows")
+      result = stripTrailSep(root) / "Temp"
+    else:
+      result = "/tmp"
+  of "config":
+    result = envDir("XDG_CONFIG_HOME")
+    if result.len == 0:
+      when defined(windows):
+        result = envDir("APPDATA")
+        if result.len == 0: result = homeBase() / "AppData" / "Roaming"
+      elif defined(macosx):
+        result = homeBase() / "Library" / "Application Support"
+      else:
+        result = homeBase() / ".config"
+  of "data":
+    result = envDir("XDG_DATA_HOME")
+    if result.len == 0:
+      when defined(windows):
+        result = envDir("LOCALAPPDATA")
+        if result.len == 0: result = homeBase() / "AppData" / "Local"
+      elif defined(macosx):
+        result = homeBase() / "Library" / "Application Support"
+      else:
+        result = homeBase() / ".local" / "share"
+  of "cache":
+    result = envDir("XDG_CACHE_HOME")
+    if result.len == 0:
+      when defined(windows):
+        # Not the whole %LOCALAPPDATA%: browser profiles and credentials
+        # live there, and so does 3code itself.
+        result = envDir("LOCALAPPDATA")
+        if result.len == 0: result = homeBase() / "AppData" / "Local"
+        result = result / "Cache"
+      elif defined(macosx):
+        result = homeBase() / "Library" / "Caches"
+      else:
+        result = homeBase() / ".cache"
+  of "state":
+    result = envDir("XDG_STATE_HOME")
+    if result.len == 0:
+      when defined(windows):
+        result = envDir("LOCALAPPDATA")
+        if result.len == 0: result = homeBase() / "AppData" / "Local"
+      elif defined(macosx):
+        result = homeBase() / "Library" / "Application Support"
+      else:
+        result = homeBase() / ".local" / "state"
+  of "bin":
+    result = homeBase() / ".local" / "bin"
+  of "repo":
+    result = findGitRepoRoot(projectDir)
+  else:
+    result = ""
+  result = cleanDir(result)
+
+proc splitDynamicTarget*(target: string): tuple[isDyn: bool, name, tail: string] =
+  ## Split a `$var` target into the token name and the subpath after it:
+  ## `$cache` -> (true, "cache", ""), `$cache/pip` -> (true, "cache", "pip").
+  ## The character after the name must be end-of-string or a separator,
+  ## so `$tmpdir` names the token `tmpdir` (unknown), never `tmp` plus
+  ## `dir`. A target without a leading `$` is not dynamic.
+  if target.len == 0 or target[0] != '$':
+    return (false, "", "")
+  let idx = target.find({'/', '\\'})
+  if idx < 0:
+    (true, target[1 .. ^1], "")
+  else:
+    (true, target[1 ..< idx], target[idx + 1 .. ^1])
+
+proc expandDynamicPath*(target, projectDir: string): tuple[ok: bool, path: string] =
+  ## Resolve a `$var` target (bare or with a subpath) to an absolute path.
+  ## A target that is not dynamic passes through unchanged (`ok`). `ok`
+  ## is false when the token is unknown or unresolvable (`$repo` outside
+  ## a git repository): the caller must drop the rule rather than fall
+  ## back to `projectDir` or `/`.
+  let (isDyn, name, tail) = splitDynamicTarget(target)
+  if not isDyn: return (true, target)
+  let base = resolveDynamicDir(name, projectDir)
+  if base.len == 0: return (false, "")
+  if tail.len == 0: return (true, base)
+  (true, base / tail)
 
 # ---------------------------------------------------------------- paths
 
@@ -406,14 +587,21 @@ proc contractPath*(path, projectDir: string; selfOnly = true): string =
 proc normalizePolicyPath*(p: string; projectDir: string): string =
   ## Resolve a policy path target to an absolute, cleaned form. An empty
   ## target (the bare access code) becomes `projectDir` itself. Tilde is
-  ## expanded. No symlink resolution: the policy file is hand-written and
-  ## the literal cleaned form is what the user expects to match.
+  ## expanded, and a `$var` target is resolved per OS
+  ## (`expandDynamicPath`) with the empty string as the answer when it
+  ## does not resolve. No symlink resolution: the policy file is
+  ## hand-written and the literal cleaned form is what the user expects
+  ## to match.
   ##
   ## On Windows, `*:\` / `*:/` / `*:` / `/` / `\` normalize to the
   ## universal root `\`, MSYS `/c/...` and `\c\...` map to `C:\...`,
   ## UNC `\\server\share` and `//server/share` normalize to
   ## `\\server\share`, and drive letters uppercase.
   var q = p.strip
+  if q.len > 0 and q[0] == '$':
+    let (ok, expanded) = expandDynamicPath(q, projectDir)
+    if not ok: return ""
+    q = expanded
   when defined(windows):
     if q.len == 0:
       result = msysDrivePath(projectDir).normalizedPath
@@ -478,6 +666,7 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
   ## comments are skipped. Unrecognised verbs, bad hosts, and bad ports
   ## are skipped silently so a half-edited file still loads its valid
   ## lines (the user owns this file and can see what they wrote).
+  ## A `$var` target that does not resolve drops its line too.
   for raw in text.splitLines:
     let line = raw.strip(leading = true, trailing = false)
     if line.len == 0 or line[0] == '#': continue
@@ -498,6 +687,10 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
     let (target, _) = splitTargetDepth(rest)
     if classifyTarget(target) == rkPath:
       let (path, oneLevel) = pathTargetDepth(rest, projectDir)
+      # An empty path is an unresolved `$var` (unknown token, or `$repo`
+      # outside a git repository). Drop the rule: an empty path would
+      # otherwise read as the filesystem root.
+      if path.len == 0: continue
       result.add Rule(access: access, kind: rkPath, selfOnly: oneLevel,
                       path: path)
     else:
@@ -704,9 +897,16 @@ proc replaceAccess*(text, target, verb: string;
     let depth = if splitTargetDepth(t).selfOnly: "" else: "\x02"
     if classifyTarget(tgt) == rkPath:
       if cmpPaths:
-        let oneLevel = pathTargetDepth(t, projectDir).selfOnly
-        let mark = if oneLevel: "" else: "\x02"
-        ('\x01', pathRuleKey(normalizePolicyPath(tgt, projectDir)) & mark)
+        let norm = normalizePolicyPath(tgt, projectDir)
+        if norm.len == 0:
+          # An unresolvable `$var` (unknown token, or `$repo` outside a
+          # git repository): key on the raw spelling, so two unresolved
+          # lines never collapse onto one empty key and strip each other.
+          ('\x01', "\x03" & tgt & depth)
+        else:
+          let oneLevel = pathTargetDepth(t, projectDir).selfOnly
+          let mark = if oneLevel: "" else: "\x02"
+          ('\x01', pathRuleKey(norm) & mark)
       else:
         ('\x01', tgt & depth)
     else:
@@ -748,7 +948,7 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
   ## the same target are stripped, so flipping allow -> deny (or back)
   ## moves the rule to the end instead of stacking duplicates; other
   ## targets keep their order. Host targets pass through unchanged.
-  ## Returns false on write failure.
+  ## A `$var` target keeps its token spelling. Returns false on write failure.
   let word =
     case access
     of akDeny: "deny"
@@ -756,7 +956,12 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
     of akWritable: "allow"
     of akAsk: "ask"
   var t = target
-  if projectDir.len > 0 and classifyTarget(t) == rkPath and t.len > 0:
+  if t.strip.startsWith("$"):
+    # A `$var` target keeps the token spelling the user wrote: the file
+    # stays portable instead of pinning today's resolved directory.
+    # Deduplication still compares the resolved paths (`keyOf`).
+    t = t.strip()
+  elif projectDir.len > 0 and classifyTarget(t) == rkPath and t.len > 0:
     let (path, oneLevel) = pathTargetDepth(t, projectDir)
     t = contractPath(path, projectDir, oneLevel)
   try:
