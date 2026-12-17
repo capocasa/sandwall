@@ -676,10 +676,7 @@ suite "dynamic directory tokens ($var)":
           if isOwnedRealDir(perUser, getuid().int): perUser
           else: getTempDir().normalizedPath
         check getUserTempDir() == want)
-  when not defined(windows) and not defined(macosx):
-    # `getTempDir()` on macOS is `/var/folders/...` and `/var` is a
-    # symlink to `/private/var`, so every path there has a symlinked
-    # component; `getUserTempDir` never reaches this check on macOS.
+  when not defined(windows):
     test "isOwnedRealDir rejects symlinks, non-dirs, other owners":
       let base = getTempDir() / ("sandwall-owned-" & $getCurrentProcessId())
       createDir(base)
