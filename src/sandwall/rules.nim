@@ -271,13 +271,13 @@ func cleanDir(p: string): string =
     result = p.normalizedPath
   if result.len > 1: result = stripTrailSep(result)
 
-proc homeBase(): string =
+func homeBase(): string =
   ## Home dir without its trailing separator (empty when unresolvable).
   let h = getHomeDir()
   if h.len == 0: return ""
   stripTrailSep(h)
 
-proc envDir(name: string): string =
+func envDir(name: string): string =
   ## An environment override directory (XDG_*), cleaned, or "" when
   ## unset or empty.
   let v = getEnv(name)
