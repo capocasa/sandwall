@@ -632,9 +632,9 @@ suite "dynamic directory tokens ($var)":
   const noXdg = @["", "", "", ""]
 
   test "known tokens are paths, never hosts":
-    check DynamicVars == @["tmp", "systmp", "config", "data", "cache",
+    check DynamicVars == @["tmp", "usertmp", "config", "data", "cache",
                            "state", "bin", "repo"]
-    for t in ["$tmp", "$systmp", "$config", "$data", "$cache", "$state",
+    for t in ["$tmp", "$usertmp", "$config", "$data", "$cache", "$state",
               "$bin", "$repo", "$cache/pip", "$repo/build", "$config\\git",
               "$unknown", "$", "$TMP", "$tmpdir"]:
       check classifyTarget(t) == rkPath
@@ -650,16 +650,16 @@ suite "dynamic directory tokens ($var)":
     check splitDynamicTarget("$") == (isDyn: true, name: "", tail: "")
     check splitDynamicTarget("./x") == (isDyn: false, name: "", tail: "")
 
-  test "$tmp and $systmp resolve to the OS temp dirs":
+  test "$tmp and $usertmp resolve to the OS temp dirs":
     when defined(windows):
-      check resolveDynamicDir("systmp", proj) ==
+      check resolveDynamicDir("tmp", proj) ==
         (getEnv("SystemRoot", r"C:\Windows") / "Temp").normalizedPath
     else:
-      check resolveDynamicDir("systmp", proj) == "/tmp"
-    check resolveDynamicDir("tmp", proj) == getTempDir().normalizedPath
+      check resolveDynamicDir("tmp", proj) == "/tmp"
+    check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath
     when not defined(windows):
       withEnvVars(["TMPDIR"], ["/tmp/custom-tmpdir"], proc() =
-        check resolveDynamicDir("tmp", proj) == "/tmp/custom-tmpdir")
+        check resolveDynamicDir("usertmp", proj) == "/tmp/custom-tmpdir")
 
   test "$bin is ~/.local/bin everywhere":
     check resolveDynamicDir("bin", proj) == home / ".local" / "bin"
