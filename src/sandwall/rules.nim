@@ -70,10 +70,9 @@
 ## network restrictions".
 ##
 ## A `$var` target is resolved to an absolute path at parse time, so
-## internal rule storage never carries the token: `$tmp` is the temp
-## directory the platform hands out (`getTempDir`: `$TMPDIR` on POSIX,
-## `%TEMP%` on Windows), `$usertmp` the user's own temp directory
-## (`$XDG_RUNTIME_DIR`, `%LOCALAPPDATA%\Temp`, macOS `/var/folders/...`),
+## internal rule storage never carries the token: `$tmp` is the global temp
+## directory (`/tmp`, `%SystemRoot%\Temp`), `$usertmp` the environment's
+## own (`$TMPDIR`, macOS `/var/folders/...`, `%TEMP%`),
 ## `$config`/`$data`/`$cache`/`$state` the per-OS user directories,
 ## `$bin` the user executable directory, and `$repo` the nearest `.git`
 ## ancestor of `projectDir`. A token that does not resolve drops the
@@ -318,28 +317,17 @@ proc resolveDynamicDir*(name, projectDir: string): string =
   ## is the whole `%LOCALAPPDATA%` on Windows).
   case name
   of "tmp":
+    when defined(windows):
+      let root = getEnv("SystemRoot", r"C:\Windows")
+      result = stripTrailSep(root) / "Temp"
+    else:
+      result = "/tmp"
+  of "usertmp":
     when defined(android):
       # Nim before 2.4 did not honor TMPDIR in getTempDir on Android.
       result = envDir("TMPDIR")
     else:
       result = ""
-    if result.len == 0:
-      result = stripTrailSep(getTempDir())
-  of "usertmp":
-    ## The per-user temp dir where the OS has one that is not already
-    ## `getTempDir()`: the user's runtime dir on Linux (per-user, mode
-    ## 0700, tmpfs), `%LOCALAPPDATA%\Temp` on Windows. macOS's
-    ## `getTempDir()` is already the per-user `/var/folders/...`. Falls
-    ## back to `getTempDir()` when the OS has none, or the candidate is
-    ## not a directory.
-    when defined(windows):
-      result = envDir("LOCALAPPDATA")
-      if result.len > 0: result = result / "Temp"
-    elif not defined(macosx) and not defined(android):
-      result = envDir("XDG_RUNTIME_DIR")
-    else:
-      result = ""
-    if result.len > 0 and not dirExists(result): result = ""
     if result.len == 0:
       result = stripTrailSep(getTempDir())
   of "config":

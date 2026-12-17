@@ -21,10 +21,7 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
   `findGitRepoRoot`). An unresolvable token (`$unknown`, or `$repo` outside
   a git repository) drops its rule. `appendRule` keeps the token spelling;
   `replaceAccess` dedupes a token against its resolved path and keeps
-  different unresolved tokens apart. `$tmp` is the platform temp directory
-  (`getTempDir`: `$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) and
-  `$usertmp` the user's own (`$XDG_RUNTIME_DIR`, `%LOCALAPPDATA%\Temp`,
-  macOS `/var/folders/...`), falling back to `$tmp`.
+  different unresolved tokens apart.
 
 ### Fixed
 
