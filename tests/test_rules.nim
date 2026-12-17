@@ -2,8 +2,6 @@
 ## checkPath, resolve, render. Pure logic, no sandboxing involved.
 
 import std/[os, strutils, unittest]
-when not defined(windows):
-  import std/posix
 import sandwall/rules
 
 const proj = when defined(windows): r"C:\work\proj" else: "/work/proj"
@@ -654,43 +652,29 @@ suite "dynamic directory tokens ($var)":
 
   test "$tmp and $usertmp resolve to the OS temp dirs":
     check resolveDynamicDir("tmp", proj) == getTempDir().normalizedPath
-    check resolveDynamicDir("usertmp", proj) == getUserTempDir().normalizedPath
     when not defined(windows):
       withEnvVars(["TMPDIR"], ["/tmp/custom-tmpdir"], proc() =
-        check resolveDynamicDir("tmp", proj) == "/tmp/custom-tmpdir"
-        check getUserTempDir() == "/tmp/custom-tmpdir")
+        check resolveDynamicDir("tmp", proj) == "/tmp/custom-tmpdir")
     when defined(windows):
       let localAppData = getEnv("LOCALAPPDATA")
       withEnvVars(["LOCALAPPDATA"], [""], proc() =
-        check getUserTempDir() == getTempDir().normalizedPath)
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
       if localAppData.len > 0:
-        check getUserTempDir() == (localAppData / "Temp").normalizedPath
+        check resolveDynamicDir("usertmp", proj) ==
+          (localAppData / "Temp").normalizedPath
     elif defined(macosx):
-      check getUserTempDir() == getTempDir().normalizedPath
+      check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath
     else:
-      # Linux: $TMPDIR, else /tmp/user/<uid> when that is a real directory
-      # owned by the user, else /tmp.
-      withEnvVars(["TMPDIR"], [""], proc() =
-        let perUser = "/tmp/user" / $getuid()
-        let want =
-          if isOwnedRealDir(perUser, getuid().int): perUser
-          else: getTempDir().normalizedPath
-        check getUserTempDir() == want)
-  when not defined(windows):
-    test "isOwnedRealDir rejects symlinks, non-dirs, other owners":
-      let base = getTempDir() / ("sandwall-owned-" & $getCurrentProcessId())
-      createDir(base)
-      defer: removeDir(base)
-      let mine = base / "mine"
-      createDir(mine)
-      check isOwnedRealDir(mine, getuid().int)
-      writeFile(base / "file.txt", "x")
-      check not isOwnedRealDir(base / "file.txt", getuid().int)
-      check not isOwnedRealDir(mine, getuid().int + 1)
-      createSymlink(mine, base / "link")
-      check not isOwnedRealDir(base / "link", getuid().int)
-      check not isOwnedRealDir(base / "missing", getuid().int)
-      check not isOwnedRealDir("relative/x", getuid().int)
+      # Linux: the user's runtime dir when it exists, else getTempDir().
+      let rt = getTempDir() / ("sandwall-rt-" & $getCurrentProcessId())
+      createDir(rt)
+      defer: removeDir(rt)
+      withEnvVars(["XDG_RUNTIME_DIR"], [rt], proc() =
+        check resolveDynamicDir("usertmp", proj) == rt.normalizedPath)
+      withEnvVars(["XDG_RUNTIME_DIR"], [proj / "missing"], proc() =
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
+      withEnvVars(["XDG_RUNTIME_DIR"], [""], proc() =
+        check resolveDynamicDir("usertmp", proj) == getTempDir().normalizedPath)
 
   test "$bin is ~/.local/bin everywhere":
     check resolveDynamicDir("bin", proj) == home / ".local" / "bin"

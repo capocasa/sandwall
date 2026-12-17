@@ -23,10 +23,8 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
   `replaceAccess` dedupes a token against its resolved path and keeps
   different unresolved tokens apart. `$tmp` is the platform temp directory
   (`getTempDir`: `$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) and
-  `$usertmp` the user's own (`getUserTempDir`: `$TMPDIR`, else
-  `/tmp/user/<uid>` when it is a real directory owned by the user, else
-  `/tmp` on Linux; `/var/folders/...` on macOS; `%LOCALAPPDATA%\Temp` on
-  Windows), falling back to `$tmp`.
+  `$usertmp` the user's own (`$XDG_RUNTIME_DIR`, `%LOCALAPPDATA%\Temp`,
+  macOS `/var/folders/...`), falling back to `$tmp`.
 
 ### Fixed
 
