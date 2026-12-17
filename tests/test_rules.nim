@@ -837,6 +837,15 @@ suite "dynamic directory tokens ($var)":
     # depth stays part of the identity
     check replaceAccess("allow $cache\n", "$cache/", "deny", proj) ==
       "allow $cache\ndeny $cache/\n"
+    # the policy-file spelling (`~/...` form) matches the token both ways
+    withEnvVars(xdgKeys, noXdg, proc() =
+      let cached = contractPath(resolveDynamicDir("cache", proj), proj,
+                                selfOnly = false)
+      check cached.startsWith("~")
+      check replaceAccess("allow " & cached & "\n", "$cache/", "deny", proj) ==
+        "deny $cache/\n"
+      check replaceAccess("deny $cache/\n", cached, "allow", proj) ==
+        "allow " & cached & "\n")
 
   test "unresolved tokens do not strip each other":
     let text = "allow $unknown1\nreadonly $unknown2/\n"
