@@ -7,6 +7,12 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- New policy access word `readask` (`akReadAsk`): enforced exactly like
+  `readonly` (reads and execs allowed, writes fenced), but flagged so a
+  consumer can offer an approval for the write the fence denied instead
+  of reporting a hard readonly denial. `parsePolicy`, `renderPolicy`,
+  `replaceAccess` and `appendRule` carry the word; `resolve` maps it to
+  the readonly lists; host rules of that kind are dropped like `ask`.
 - Add `includeBaseline: bool = true` to `resolve`, `restrict`, `runSandboxed`,
   `landlock.restrictImpl`, and `seatbelt.buildProfile`/`restrictImpl` so
   callers that express the OS baseline directly in their own policy rules can

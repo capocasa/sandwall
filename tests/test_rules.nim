@@ -335,6 +335,40 @@ suite "ask verb":
     const wantVault = when defined(windows): ".\\vault" else: "./vault"
     check text.strip.endsWith("ask " & wantVault)
 
+suite "readask verb":
+  test "parse and checkPath":
+    let pol = parsePolicy("deny /\nallow /tmp/\nreadask /tmp/vault\n", proj)
+    when not defined(windows):
+      check pol.checkPath("/tmp/other") == akWritable
+      check pol.checkPath("/tmp/vault/k") == akReadAsk
+  test "reads as a readonly fence for the backends":
+    when defined(posix) and not defined(windows):
+      let base = getTempDir() / ("sandwall-readask-" & $getCurrentProcessId())
+      createDir(base)
+      createDir(base / "s")
+      let r = parsePolicy("deny /\nreadask " & base & "/\n", proj).resolve()
+      check r.readonly == @[base]
+      let rs = parsePolicy("deny /\nreadask " & base & "\n", proj).resolve()
+      check rs.readonlySelf == @[base]
+      removeDir(base)
+  test "readask host rules are dropped (wall has no user to ask)":
+    let pol = parsePolicy("readask vault.internal\n", proj)
+    check pol.resolve().hosts.len == 0
+  test "render label":
+    let pol = parsePolicy("readask ./vault\n", proj)
+    const wantVault = when defined(windows): ".\\vault" else: "./vault"
+    check ("readask   " & wantVault) in renderPolicy(pol, proj)
+  test "appendRule writes the readask word and replaces one in place":
+    let dir = getTempDir() / "sw-readask-append"
+    createDir(dir)
+    let f = dir / "policy"
+    writeFile(f, "allow ./\nreadask ./vault\n")
+    check appendRule(f, "./vault", akReadAsk, proj)
+    let text = readFile(f)
+    check text.count("vault") == 1
+    const wantVault = when defined(windows): ".\\vault" else: "./vault"
+    check text.strip.endsWith("readask " & wantVault)
+
 suite "concatenated levels":
   # Cascade semantics are the consumer's job (3code concatenates its
   # levels and parses once); these tests pin the property that makes

@@ -15,6 +15,13 @@
 ##                       (3code's bash tool prompts and, on approval,
 ##                       rewrites the policy to allow). Consumers that
 ##                       never ask see a plain deny.
+##   readask  readask  - enforced exactly like readonly, but flagged so a
+##                       consumer can offer an approval for the write
+##                       that the read-only fence denied: reads need no
+##                       question, a write asks again instead of being a
+##                       hard denial (3code grants it on a read ask, so
+##                       the next write to the same path is another ask).
+##                       Consumers that never ask see a plain readonly.
 ##
 ## A verb only matches at a word boundary (end of line or whitespace
 ## after it), so hostnames that begin with the same letters
@@ -109,7 +116,7 @@ export paths.isPathUnder, paths.isWinAllDrivesTarget, paths.msysDrivePath,
 
 type
   AccessKind* = enum
-    akDeny, akReadOnly, akWritable, akAsk
+    akDeny, akReadOnly, akWritable, akAsk, akReadAsk
 
   RuleKind* = enum
     rkPath, rkHost
@@ -736,6 +743,7 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
     of "deny": access = akDeny
     of "readonly": access = akReadOnly
     of "ask": access = akAsk
+    of "readask": access = akReadAsk
     else: rest = line
     if rest.len == 0:
       rest = line[first.len .. ^1].strip()
@@ -828,8 +836,8 @@ proc resolve*(rules: openArray[Rule]; includeBaseline: bool = true): Resolved =
       # Denies are carried too: last-wins happens per host:port KEY, so
       # `+host:80` then `-host:443` must keep BOTH rules (the matcher
       # sees them in policy order). The wall's HostList does the real
-      # last-wins at match time. akReadOnly and akAsk are meaningless
-      # for hosts (the wall has no user to ask) and dropped.
+      # last-wins at match time. akReadOnly, akAsk and akReadAsk are
+      # meaningless for hosts (the wall has no user to ask) and dropped.
       if latest[k] in {akDeny, akWritable}:
         let c = key.rfind(':')
         result.hosts.add Rule(access: latest[k], kind: rkHost,
@@ -846,7 +854,10 @@ proc resolve*(rules: openArray[Rule]; includeBaseline: bool = true): Resolved =
       of akWritable:
         if selfOnly: result.writableSelf.add p
         else: result.writable.add p
-      of akReadOnly:
+      of akReadOnly, akReadAsk:
+        # `readask` is a readonly fence to the backends: the read grant
+        # is what the user approved, and the write denial is what raises
+        # the next ask.
         if selfOnly: result.readonlySelf.add p
         else: result.readonly.add p
       of akDeny, akAsk:
@@ -863,7 +874,7 @@ proc resolve*(rules: openArray[Rule]; includeBaseline: bool = true): Resolved =
         var superseded = false
         for j in lastIndex[k] + 1 ..< rules.len:
           let rr = rules[j]
-          if rr.access in {akWritable, akReadOnly} and covers(rr, p):
+          if rr.access in {akWritable, akReadOnly, akReadAsk} and covers(rr, p):
             superseded = true
             break
         if superseded: continue
@@ -911,6 +922,7 @@ proc renderPolicy*(rules: openArray[Rule];
       case r.access
       of akDeny: "deny    "
       of akReadOnly: "readonly"
+      of akReadAsk: "readask "
       of akWritable: "allow   "
       of akAsk: "ask     "
     case r.kind
@@ -982,7 +994,7 @@ proc replaceAccess*(text, target, verb: string;
       continue
     let first = line.split(Whitespace, 1)[0]
     var rest = ""
-    if first in ["allow", "deny", "readonly", "ask"]:
+    if first in ["allow", "deny", "readonly", "ask", "readask"]:
       rest = line[first.len .. ^1].strip()
       let ruleKey = keyOf(rest)
       if ruleKey == targetKey:
@@ -1008,6 +1020,7 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
     case access
     of akDeny: "deny"
     of akReadOnly: "readonly"
+    of akReadAsk: "readask"
     of akWritable: "allow"
     of akAsk: "ask"
   var t = target
