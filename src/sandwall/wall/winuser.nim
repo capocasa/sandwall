@@ -202,6 +202,13 @@ when defined(windows):
       lpStartupInfo: ptr STARTUPINFO;
       lpProcessInformation: ptr PROCESS_INFORMATION): WINBOOL {.stdcall,
       dynlib: "advapi32", importc: "CreateProcessAsUserW".}
+  # The real 11-argument prototype (winbase.h); a hand-written import
+  # with CreateProcessAsUserW's shape misaligns the stack.
+  proc createProcessWithLogonW(user, domain, password: WideCString;
+      logonFlags: DWORD; appName: WideCString; cmdline: WideCString;
+      creationFlags: DWORD; env: pointer; cwd: WideCString;
+      si: ptr STARTUPINFO; pi: ptr PROCESS_INFORMATION): WINBOOL {.
+      stdcall, dynlib: "advapi32", importc: "CreateProcessWithLogonW".}
   proc waitForSingleObject(hHandle: Handle;
       dwMilliseconds: DWORD): DWORD {.stdcall, dynlib: "kernel32",
       importc: "WaitForSingleObject".}
@@ -869,14 +876,34 @@ when defined(windows):
     ## False when setup never ran, the spawn fails, or the probe
     ## connects. The `wall wfp-probe` subcommand is one line in the
     ## consumer's CLI (wfp.wfpProbeMain).
-    let ph = try:
-      spawnAsSandwall([getAppFilename(), "wall", "wfp-probe"])
-    except OSError:
+    ##
+    ## Launched with CreateProcessWithLogonW, not
+    ## CreateProcessAsUserW: the latter needs
+    ## SeAssignPrimaryTokenPrivilege, which a standard user token (and
+    ## any UAC-filtered or ssh logon) does not hold, so it failed 1314
+    ## for every non-elevated caller and the probe reported a missing
+    ## fence on a healthy install. CPLW takes the stored password and
+    ## needs no privilege; the sandboxed child already launches that
+    ## way (rtoken.spawnSandboxed).
+    let (ok, password) = loadSandwallCred()
+    if not ok:
       return false
-    defer: discard closeHandle(ph)
-    if waitForSingleObject(ph, 20000) != 0:
+    let cmdline = newWideCString(quoteCmdLine(
+      [getAppFilename(), "wall", "wfp-probe"]))
+    var si: STARTUPINFO
+    zeroMem(addr si, sizeof(si))
+    si.cb = DWORD(sizeof(si))
+    var pi: PROCESS_INFORMATION
+    if createProcessWithLogonW(newWideCString(sandwallUserName),
+        newWideCString("."), newWideCString(password), DWORD(0), nil, cmdline,
+        DWORD(CREATE_NO_WINDOW), nil, nil, addr si, addr pi) == 0:
+      return false
+    defer:
+      discard closeHandle(pi.hThread)
+      discard closeHandle(pi.hProcess)
+    if waitForSingleObject(pi.hProcess, 20000) != 0:
       return false
     var code: DWORD
-    if getExitCodeProcess(ph, addr code) == 0:
+    if getExitCodeProcess(pi.hProcess, addr code) == 0:
       return false
     code == 0
