@@ -15,7 +15,7 @@
 ##                       (3code's bash tool prompts and, on approval,
 ##                       rewrites the policy to allow). Consumers that
 ##                       never ask see a plain deny.
-##   readask  readask  - enforced exactly like readonly, but flagged so a
+##   read  read  - enforced exactly like readonly, but flagged so a
 ##                       consumer can offer an approval for the write
 ##                       that the read-only fence denied: reads need no
 ##                       question, a write asks again instead of being a
@@ -743,7 +743,7 @@ proc parsePolicy*(text: string; projectDir: string): seq[Rule] =
     of "deny": access = akDeny
     of "readonly": access = akReadOnly
     of "ask": access = akAsk
-    of "readask": access = akReadAsk
+    of "read": access = akReadAsk
     else: rest = line
     if rest.len == 0:
       rest = line[first.len .. ^1].strip()
@@ -855,7 +855,7 @@ proc resolve*(rules: openArray[Rule]; includeBaseline: bool = true): Resolved =
         if selfOnly: result.writableSelf.add p
         else: result.writable.add p
       of akReadOnly, akReadAsk:
-        # `readask` is a readonly fence to the backends: the read grant
+        # `read` is a readonly fence to the backends: the read grant
         # is what the user approved, and the write denial is what raises
         # the next ask.
         if selfOnly: result.readonlySelf.add p
@@ -922,7 +922,7 @@ proc renderPolicy*(rules: openArray[Rule];
       case r.access
       of akDeny: "deny    "
       of akReadOnly: "readonly"
-      of akReadAsk: "readask "
+      of akReadAsk: "read "
       of akWritable: "allow   "
       of akAsk: "ask     "
     case r.kind
@@ -994,7 +994,7 @@ proc replaceAccess*(text, target, verb: string;
       continue
     let first = line.split(Whitespace, 1)[0]
     var rest = ""
-    if first in ["allow", "deny", "readonly", "ask", "readask"]:
+    if first in ["allow", "deny", "readonly", "ask", "read"]:
       rest = line[first.len .. ^1].strip()
       let ruleKey = keyOf(rest)
       if ruleKey == targetKey:
@@ -1020,7 +1020,7 @@ proc appendRule*(policyFile, target: string; access: AccessKind;
     case access
     of akDeny: "deny"
     of akReadOnly: "readonly"
-    of akReadAsk: "readask"
+    of akReadAsk: "read"
     of akWritable: "allow"
     of akAsk: "ask"
   var t = target

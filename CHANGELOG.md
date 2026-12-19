@@ -7,7 +7,7 @@ Format loosly based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- New policy access word `readask` (`akReadAsk`): enforced exactly like
+- New policy access word `read` (`akReadAsk`): enforced exactly like
   `readonly` (reads and execs allowed, writes fenced), but flagged so a
   consumer can offer an approval for the write the fence denied instead
   of reporting a hard readonly denial. `parsePolicy`, `renderPolicy`,
